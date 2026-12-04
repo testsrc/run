@@ -37,6 +37,9 @@ inputs:
   upload:
     description: "true (the default): send results.json to testsrc when the run ends, so your account's Runs page keeps the history (180 days) and the summary says what broke or got fixed since the last run on this branch. false: the results stay in this job."
     default: "true"
+  retries:
+    description: "Play a failing case again up to this many times (0 to 3). A pass on a retry counts, and the first failure stays in the report as INFO. For real-time players on a shared CI machine, where one late frame can be dropped: 1."
+    default: "0"
   runner-version:
     description: A runner version (0.2.0 or later), or latest.
     default: latest
@@ -123,3 +126,4 @@ runs:
         IN_LOCK_FILE: ${{ steps.resolve.outputs.lock-file }}
         # a pull request's own head commit: github.sha is then the merge commit GitHub made for the run
         TESTSRC_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        IN_RETRIES: ${{ inputs.retries }}

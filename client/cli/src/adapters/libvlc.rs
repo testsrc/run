@@ -254,7 +254,9 @@ pub fn play(path: &str, logfile: &str, o: &Options) -> Vec<Value> {
         Ok(l) => l,
         Err(e) => return vec![json!({"t": "meta", "player": "libvlc"}), json!({"t": "log", "level": "error", "msg": e})],
     };
-    let args: Vec<CString> = ["--quiet", "--intf=dummy", "--aout=amem", "--no-video-title-show", "--no-osd",
+    // --no-spu: VLC blends subtitles into the picture the callback gets, over the frame code (once a font is
+    // installed). The other adapters read the decoded picture alone, and so does this one.
+    let args: Vec<CString> = ["--quiet", "--intf=dummy", "--aout=amem", "--no-video-title-show", "--no-osd", "--no-spu",
                               "--avcodec-hw=none", "--file-logging", &format!("--logfile={logfile}"), "--log-verbose=0"]
         .iter().map(|a| CString::new(*a).unwrap()).collect();
     let argv: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();

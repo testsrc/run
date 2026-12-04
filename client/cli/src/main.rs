@@ -16,12 +16,15 @@
 //! The lock file's `expected` list (testsrc.lock, read when it exists) names cases expected to fail: they run and are
 //! reported, and only an unexpected failure makes the exit code 1.
 //! The player never sees TESTSRC_TOKEN: it is the code under test, and its logs may end up in public artifacts.
+//! Without TESTSRC_TOKEN, `fetch` and `run` on a person's own machine use a try token (try_token.rs): the starter
+//! cases for 24 hours, no sign-in. Never in CI.
 
 mod adapters;
 mod api;
 mod lock;
 mod matrix;
 mod report;
+mod try_token;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -220,7 +223,7 @@ fn main() {
             std::fs::write(&out, text).unwrap_or_else(|e| die(&format!("{}: {e}", out.display())));
         }
         Cmd::List { common: c, player } => {
-            let (api, catalog, cases) = open(&c, player.map(Player::name));
+            let (api, catalog, cases) = open(&c, player.map(Player::name), false);
             let snapshot = catalog["snapshot"].as_str().unwrap_or("");
             for c in &cases {
                 println!("{:44} layer {}  {:8.1} MB  {}", c["id"].as_str().unwrap_or(""), c["layer"],
@@ -230,7 +233,7 @@ fn main() {
             drop(api);
         }
         Cmd::Fetch { common: c, player } => {
-            let (api, catalog, cases) = open(&c, player.map(Player::name));
+            let (api, catalog, cases) = open(&c, player.map(Player::name), true);
             let cache = cache_dir(&c, &catalog);
             for (i, case) in cases.iter().enumerate() {
                 api::fetch(&api, case, &cache).unwrap_or_else(|e| die(&e.to_string()));
@@ -300,10 +303,35 @@ fn starter(catalog: &Value, engine: Option<&str>) -> (Vec<String>, String) {
     (list, note)
 }
 
-fn open(c: &Common, engine: Option<&str>) -> (api::Api, Value, Vec<Value>) {
-    let api = api::Api::new(&c.api, std::env::var("TESTSRC_TOKEN").ok().filter(|t| !t.is_empty()), c.snapshot.clone());
-    let catalog = api.json("/catalog", false).unwrap_or_else(|e| die(&e.to_string()));
-    let patterns: Vec<String> = c.cases.iter().flat_map(|p| {
+/// The API with the run's token, the catalog and the cases asked for. `may_try`: without TESTSRC_TOKEN, off CI, a
+/// try token, and then "starter" when no case is named (a try token fetches nothing else).
+fn open(c: &Common, engine: Option<&str>, may_try: bool) -> (api::Api, Value, Vec<Value>) {
+    let env_token = std::env::var("TESTSRC_TOKEN").ok().filter(|t| !t.is_empty());
+    let ci = try_token::in_ci(|k| std::env::var(k).ok());
+    let root = c.cache.clone().unwrap_or_else(default_cache);
+    let (token, trying, saved) = match try_token::choose(env_token, may_try, ci) {
+        Some(t) => (t, false, false),
+        None => {
+            let (t, new) = try_token::get(&c.api, &root, engine);
+            try_token::announce(&root, new);
+            (Some(t), true, !new)
+        }
+    };
+    let mut api = api::Api::new(&c.api, token, c.snapshot.clone());
+    let catalog = match api.json("/catalog", false) {
+        // A saved try token the API refuses (revoked, or given by another --api): forget it and ask for a new one
+        Err(e) if saved && e.to_string().starts_with("401 ") => {
+            try_token::forget(&root);
+            let (t, _) = try_token::get(&c.api, &root, engine);
+            try_token::announce(&root, true);
+            api = api::Api::new(&c.api, Some(t), c.snapshot.clone());
+            api.json("/catalog", false)
+        }
+        r => r,
+    }
+    .unwrap_or_else(|e| die(&e.to_string()));
+    let named = if trying && c.cases.is_empty() { vec!["starter".to_string()] } else { c.cases.clone() };
+    let patterns: Vec<String> = named.iter().flat_map(|p| {
         if p != "starter" { return vec![p.clone()]; }
         let (list, note) = starter(&catalog, engine);
         eprintln!("testsrc: {note}");
@@ -387,7 +415,7 @@ fn run(c: &Common, player: Player, command: Option<String>, out: &Path, junit: O
     let limit_reached = time_limit.map(|m| format!("the time limit of {} minutes was reached", minutes(m))).unwrap_or_default();
     let stop_note = |why: &str| eprintln!("testsrc: {}. Stopping here: the results so far are kept, the cases left are skipped.",
                                           why.trim_end_matches('.'));
-    let (api, catalog, cases) = open(c, Some(player.name()));
+    let (api, catalog, cases) = open(c, Some(player.name()), true);
     let snapshot = catalog["snapshot"].as_str().unwrap_or("").to_string();
     let cache = cache_dir(c, &catalog);
     // a line of the list that names no case of this snapshot: a typo, or a case renamed since
@@ -525,11 +553,12 @@ fn run(c: &Common, player: Player, command: Option<String>, out: &Path, junit: O
 
 /// The expectation the checker judges a run against: the fact sheet's `expect`, except that a file declaring no
 /// duration of its own (`container.duration_s` null: no Duration element and no index, like a Matroska file
-/// written live) leaves the player nothing to report but an estimate, so its reported duration isn't judged.
-/// What it showed (every frame, the beeps) still is.
+/// written live, and ffprobe did open it: `container.format` is a string) leaves the player nothing to report but
+/// an estimate, so its reported duration isn't judged. What it showed (every frame, the beeps) still is.
 fn expectation(facts: &Value) -> Value {
     let mut ex = facts["expect"].clone();
-    let declares_none = facts["container"].is_object() && facts["container"]["duration_s"].is_null();
+    // `format` null means ffprobe couldn't open the file: the null says nothing about what the file declares.
+    let declares_none = facts["container"]["format"].is_string() && facts["container"]["duration_s"].is_null();
     if declares_none && ex.is_object() {
         ex["duration_not_judged"] = Value::Bool(true);
     }
@@ -637,6 +666,12 @@ mod expectation_tests {
         let ex = expectation(&f);
         assert_eq!(ex["duration_not_judged"], json!(true));
         assert_eq!(ex["frames"], json!(180), "everything else stays");
+    }
+
+    #[test]
+    fn a_file_ffprobe_couldnt_open_keeps_its_duration_check() {
+        let f = json!({"container": {"format": null, "duration_s": null}, "expect": {"duration_s": 6}});
+        assert!(expectation(&f).get("duration_not_judged").is_none());
     }
 
     #[test]

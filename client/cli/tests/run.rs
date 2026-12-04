@@ -53,6 +53,8 @@ fn api_with(cases: &[&str], fail_at: Option<Fail>, sets: serde_json::Value) -> (
         routes.insert(format!("/v1/files/{id}"), body);
         entries.push(serde_json::json!({"id": id, "layer": 1, "outcome": "must play", "size_bytes": 10, "files": [name]}));
     }
+    // a try token (POST /v1/try, try_token.rs): the test token, for a day
+    routes.insert("/v1/try".into(), serde_json::json!({"token": TOKEN, "plan": "try", "expires_in_s": 86400}).to_string().into_bytes());
     routes.insert("/v1/catalog".into(), serde_json::json!({"snapshot": "2026-11-06", "cases": entries, "sets": sets}).to_string().into_bytes());
     let log = Arc::new(Mutex::new(vec![]));
     let seen = log.clone();
@@ -72,10 +74,15 @@ fn api_with(cases: &[&str], fail_at: Option<Fail>, sets: serde_json::Value) -> (
                     auth = h[14..].trim().to_string();
                 }
             }
-            let path = line.split_whitespace().nth(1).unwrap_or("").split('?').next().unwrap().to_string();
+            let target = line.split_whitespace().nth(1).unwrap_or("").split('?').next().unwrap().to_string();
+            // as a proxy (HTTP_PROXY): the request line has the whole URL, which the log keeps
+            let path = match target.strip_prefix("http://") {
+                Some(r) => r.find('/').map_or("/".to_string(), |i| r[i..].to_string()),
+                None => target.clone(),
+            };
             let n = {
                 let mut l = seen.lock().unwrap();
-                l.push(path.clone());
+                l.push(target);
                 l.len()
             };
             let failing = fail_at.filter(|f| f.at == n || (f.repeat && n > f.at));
@@ -97,7 +104,9 @@ fn api_with(cases: &[&str], fail_at: Option<Fail>, sets: serde_json::Value) -> (
             let retry = if failing.is_some_and(|f| f.status == 429) { "retry-after: 1\r\n" } else { "" };
             let (status, body) = match (failing, routes.get(&path)) {
                 (Some(f), _) => (f.status, format!(r#"{{"error": "{}", "code": "{}"}}"#, f.msg, f.code).into_bytes()),
-                (_, Some(b)) if path == "/v1/catalog" || auth == format!("Bearer {TOKEN}") => (200, b.clone()),
+                // as the API: a token it doesn't know is refused, on the catalog too
+                (_, Some(_)) if !auth.is_empty() && auth != format!("Bearer {TOKEN}") => (401, br#"{"error": "This token is unknown or has been revoked.", "code": "bad_token"}"#.to_vec()),
+                (_, Some(b)) if path == "/v1/catalog" || path == "/v1/try" || auth == format!("Bearer {TOKEN}") => (200, b.clone()),
                 (_, Some(_)) => (401, br#"{"error": "no token"}"#.to_vec()),
                 (_, None) => (404, br#"{"error": "No such thing."}"#.to_vec()),
             };
@@ -243,6 +252,38 @@ fn testsrc(args: &[&str], base: &str, envs: &[(&str, &str)]) -> Output {
         c.env(k, v);
     }
     c.output().unwrap()
+}
+
+/// The runner with only the proxy variables given, none from the environment it runs in
+fn behind_proxy(args: &[&str], base: &str, envs: &[(&str, &str)]) -> Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_testsrc"));
+    c.args(args).env("TESTSRC_API", base).env("TESTSRC_TOKEN", TOKEN).env_remove("TESTSRC_SNAPSHOT").env_remove("TESTSRC_CACHE");
+    for v in ["http_proxy", "https_proxy", "all_proxy", "no_proxy"] {
+        c.env_remove(v).env_remove(v.to_ascii_uppercase());
+    }
+    c.envs(envs.iter().copied()).output().unwrap()
+}
+
+// The setup eval (4 December 2026): behind a proxy the runner went straight to the network, "Temporary failure in
+// name resolution". It now goes through HTTP_PROXY and the others, except for hosts NO_PROXY names.
+#[test]
+fn requests_go_through_the_proxy_the_environment_names() {
+    let (base, log) = api(&CASES, None);
+    let proxy = base.trim_end_matches("/v1");
+    let far = "http://api.testsrc.invalid/v1";
+    let out = behind_proxy(&["list", "codec/"], far, &[("HTTP_PROXY", proxy), ("NO_PROXY", "example.org")]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("3 cases in snapshot 2026-11-06"));
+    assert_eq!(log.lock().unwrap().as_slice(), ["http://api.testsrc.invalid/v1/catalog"]);
+    // NO_PROXY names the API's domain: straight there, which doesn't resolve, and the proxy sees nothing
+    let out = behind_proxy(&["list"], far, &[("http_proxy", proxy), ("no_proxy", ".testsrc.invalid")]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(log.lock().unwrap().len(), 1);
+    // a proxy URL ureq can't use is said, then ignored
+    let out = behind_proxy(&["list"], far, &[("ALL_PROXY", "ftp://p:21")]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("testsrc: ignoring the proxy ftp://p:21:"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(log.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -649,4 +690,112 @@ fn outside_actions_the_commit_and_branch_come_from_git() {
     // no git at all, or not a checkout: nothing
     let r = run_in(&[("PATH", "/usr/bin:/bin"), ("GIT_DIR", "/nonexistent")]);
     assert_eq!((r["commit"].clone(), r["branch"].clone()), (serde_json::Value::Null, serde_json::Value::Null));
+}
+
+/// `testsrc run` with no TESTSRC_TOKEN, as on a laptop (no CI variable) or in CI (`ci`)
+fn run_untokened(base: &str, dir: &Path, args: &[&str], ci: bool) -> Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_testsrc"));
+    c.args(["run", "--player", "cmd", "--command", "true {file}", "--out"]).arg(dir.join("out")).args(args)
+        .env("TESTSRC_API", base).env("TESTSRC_CACHE", dir.join("cache")).env("GITHUB_STEP_SUMMARY", dir.join("summary.md"))
+        .env_remove("TESTSRC_TOKEN").env_remove("TESTSRC_SNAPSHOT");
+    for k in ["CI", "GITHUB_ACTIONS", "GITLAB_CI", "TF_BUILD", "JENKINS_URL", "TEAMCITY_VERSION", "BUILDKITE", "CIRCLECI"] {
+        c.env_remove(k);
+    }
+    if ci {
+        c.env("CI", "true");
+    }
+    c.output().unwrap()
+}
+
+const SETS: fn() -> serde_json::Value = || serde_json::json!({"starter": {"general": ["codec/a.mp4", "codec/b.mp4"], "engines": {}}});
+
+#[test]
+fn no_token_on_a_laptop_takes_a_try_token_once_and_plays_the_starter_cases() {
+    let (base, log) = api_with(&CASES, None, SETS());
+    let dir = tmp("try");
+    let out = run_untokened(&base, &dir, &[], false);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("TESTSRC_TOKEN isn't set, so this run uses a new try token"), "{err}");
+    assert!(err.contains("sign in at https://testsrc.com/account"), "{err}");
+    // no case named: the starter cases, not the whole catalog
+    assert_eq!(results(&dir)["counts"]["pass"], 2);
+    assert!(dir.join("cache").join("try-token.json").exists());
+    assert_eq!(log.lock().unwrap().iter().filter(|p| *p == "/v1/try").count(), 1);
+    // the next run reuses it
+    let out = run_untokened(&base, &dir, &["codec/c.mp4"], false);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("uses your try token"));
+    assert_eq!(log.lock().unwrap().iter().filter(|p| *p == "/v1/try").count(), 1);
+    assert_eq!(results(&dir)["counts"]["pass"], 1, "a case named is played as named");
+}
+
+#[test]
+fn a_saved_try_token_the_api_refuses_is_replaced() {
+    // revoked, or saved from another --api: the run asks for a new one instead of failing until it ends
+    let (base, log) = api_with(&CASES, None, SETS());
+    let dir = tmp("try-stale");
+    std::fs::create_dir_all(dir.join("cache")).unwrap();
+    let ends = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 7200;
+    std::fs::write(dir.join("cache").join("try-token.json"), serde_json::json!({"token": "tsk_revoked", "ends_unix": ends}).to_string()).unwrap();
+    let out = run_untokened(&base, &dir, &[], false);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("uses your try token") && err.contains("uses a new try token"), "{err}");
+    assert_eq!(log.lock().unwrap().iter().filter(|p| *p == "/v1/try").count(), 1);
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("cache").join("try-token.json")).unwrap()).unwrap();
+    assert_eq!(saved["token"], TOKEN);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.join("cache").join("try-token.json")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the token file is its owner's only");
+    }
+    assert_eq!(results(&dir)["counts"]["pass"], 2);
+}
+
+#[test]
+fn no_token_in_ci_never_asks_for_a_try_token() {
+    let (base, log) = api_with(&CASES, None, SETS());
+    let dir = tmp("try-ci");
+    let out = run_untokened(&base, &dir, &[], true);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("TESTSRC_TOKEN is not set. Sign in at https://testsrc.com/account"));
+    assert!(!log.lock().unwrap().iter().any(|p| p == "/v1/try"));
+    assert!(!dir.join("cache").join("try-token.json").exists());
+}
+
+#[test]
+fn a_refused_try_token_says_why_and_what_to_do() {
+    let (base, _) = api_with(&CASES, fail(1, 429, "try_cap", "No more try tokens today."), SETS());
+    let dir = tmp("try-cap");
+    let out = run_untokened(&base, &dir, &[], false);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(err.contains("couldn't get a try token, which a run without TESTSRC_TOKEN uses: 429 from /try: No more try tokens today."), "{err}");
+    assert!(err.contains("Sign in at https://testsrc.com/account"), "{err}");
+    assert!(!err.contains("proxy"), "{err}");
+}
+
+// The setup eval (4 December 2026): a /try the network stopped ended on "TESTSRC_TOKEN is not set" alone
+#[test]
+fn a_try_token_the_network_stops_says_so_and_names_the_proxy() {
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", closed.local_addr().unwrap());
+    drop(closed);
+    let dir = tmp("try-net");
+    let out = run_untokened(&base, &dir, &[], false);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(err.contains(&format!("couldn't get a try token, which a run without TESTSRC_TOKEN uses: /try: couldn't reach {base}: ")), "{err}");
+    assert!(err.contains("If this machine reaches the internet through a proxy, set HTTPS_PROXY.\nTESTSRC_TOKEN is not set. Sign in at https://testsrc.com/account"), "{err}");
+}
+
+#[test]
+fn list_without_a_token_asks_for_none() {
+    let (base, log) = api_with(&CASES, None, SETS());
+    let mut c = Command::new(env!("CARGO_BIN_EXE_testsrc"));
+    let out = c.args(["list"]).env("TESTSRC_API", &base).env_remove("TESTSRC_TOKEN").env_remove("CI").env_remove("GITHUB_ACTIONS").output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!log.lock().unwrap().iter().any(|p| p == "/v1/try"));
 }

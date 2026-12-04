@@ -22,6 +22,38 @@ impl std::fmt::Display for ApiError {
     }
 }
 
+/// Without a token in CI (no try token there, try.rs), or when the API refuses one
+pub const NO_TOKEN: &str = "TESTSRC_TOKEN is not set. Sign in at https://testsrc.com/account for a token, and in CI save it as the TESTSRC_TOKEN secret";
+
+/// The proxy to reach the API at `base` through, from the environment as curl reads it: https_proxy or HTTPS_PROXY
+/// (http_proxy or HTTP_PROXY for an http:// API), then all_proxy or ALL_PROXY. None when no_proxy or NO_PROXY names the
+/// host, a domain it's in, or `*`, and for loopback (a local API, and the tests' servers). ureq reads the proxy
+/// variables but not NO_PROXY, so the runner picks; the setup eval of 4 December 2026 found it ignoring both, so
+/// behind a proxy every request failed with "Temporary failure in name resolution".
+fn proxy_for(base: &str, var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let get = |names: &[&str]| names.iter().find_map(|n| var(n).filter(|v| !v.trim().is_empty()));
+    let (scheme, rest) = base.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = match hostport.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => hostport.split(':').next().unwrap_or(""),
+    }
+    .to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") || host == "::1" || host.starts_with("127.") {
+        return None;
+    }
+    if let Some(list) = get(&["no_proxy", "NO_PROXY"]) {
+        for entry in list.split(',').map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase()) {
+            if entry == "*" || (!entry.is_empty() && (host == entry || host.ends_with(&format!(".{entry}")))) {
+                return None;
+            }
+        }
+    }
+    let scheme_vars: &[&str] = if scheme.eq_ignore_ascii_case("http") { &["http_proxy", "HTTP_PROXY"] } else { &["https_proxy", "HTTPS_PROXY"] };
+    get(scheme_vars).or_else(|| get(&["all_proxy", "ALL_PROXY"]))
+}
+
 /// How many times a request is tried again after a 429 rate_limited, and after a network error.
 const RATE_RETRIES: u32 = 3;
 const NET_RETRIES: u32 = 2;
@@ -35,8 +67,14 @@ pub struct Api {
 
 impl Api {
     pub fn new(base: &str, token: Option<String>, snapshot: Option<String>) -> Self {
-        let agent = ureq::AgentBuilder::new().user_agent(&format!("testsrc-runner/{VERSION}")).build();
-        Api { base: base.trim_end_matches('/').to_string(), token, snapshot, agent }
+        let mut agent = ureq::AgentBuilder::new().user_agent(&format!("testsrc-runner/{VERSION}"));
+        if let Some(p) = proxy_for(base, |k| std::env::var(k).ok()) {
+            match ureq::Proxy::new(&p) {
+                Ok(proxy) => agent = agent.proxy(proxy),
+                Err(e) => eprintln!("testsrc: ignoring the proxy {p}: {e} (an http:// or socks5:// URL, host and port)"),
+            }
+        }
+        Api { base: base.trim_end_matches('/').to_string(), token, snapshot, agent: agent.build() }
     }
 
     fn get(&self, path: &str, auth: bool) -> Result<Box<dyn Read + Send + Sync>, ApiError> {
@@ -49,7 +87,7 @@ impl Api {
         // (without, just the baseline files and the edge cases public on testsrc.com/cases)
         match &self.token {
             Some(t) => req = req.set("authorization", &format!("Bearer {t}")),
-            None if auth => die("TESTSRC_TOKEN is not set. Create a token at https://testsrc.com/account"),
+            None if auth => die(NO_TOKEN),
             None => {}
         }
         // Transient refusals are retried: the per-minute limit (429 rate_limited) after its Retry-After, a dropped
@@ -76,6 +114,28 @@ impl Api {
                         return Err(ApiError { message: format!("{path}: {e}") });
                     }
                     eprintln!("testsrc: {path}: {e}; retrying");
+                    std::thread::sleep(std::time::Duration::from_secs(tries as u64));
+                }
+            }
+        }
+    }
+
+    /// POST /v1/try: a try token for this machine (try.rs), with the player it is for
+    pub fn try_token(&self, player: Option<&str>) -> Result<Value, ApiError> {
+        let body = serde_json::json!({ "player": player }).to_string();
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            match self.agent.post(&format!("{}/try", self.base)).set("content-type", "application/json").send_string(&body) {
+                Ok(r) => return serde_json::from_reader(r.into_reader()).map_err(|e| ApiError { message: format!("/try: bad JSON: {e}") }),
+                Err(ureq::Error::Status(code, r)) => {
+                    let msg = serde_json::from_str::<Value>(&r.into_string().unwrap_or_default()).ok()
+                        .and_then(|j| j["error"].as_str().map(String::from)).unwrap_or_default();
+                    return Err(ApiError { message: format!("{code} from /try: {msg}") });
+                }
+                Err(e) if tries > NET_RETRIES => return Err(ApiError { message: format!("/try: couldn't reach {}: {e}", self.base) }),
+                Err(e) => {
+                    eprintln!("testsrc: /try: {e}; retrying");
                     std::thread::sleep(std::time::Duration::from_secs(tries as u64));
                 }
             }
@@ -204,6 +264,33 @@ pub fn files_of(case: &Value, cache: &Path) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proxy_for_reads_the_environment_as_curl_does() {
+        use super::proxy_for;
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
+        let api = "https://testsrc.com/v1";
+        assert_eq!(proxy_for(api, env(&[])), None);
+        assert_eq!(proxy_for(api, env(&[("HTTPS_PROXY", "http://p:3128")])), Some("http://p:3128".into()));
+        assert_eq!(proxy_for(api, env(&[("https_proxy", "http://low:1"), ("HTTPS_PROXY", "http://up:2")])), Some("http://low:1".into()));
+        // an https API doesn't use HTTP_PROXY, an http:// one does; ALL_PROXY covers both; empty is unset
+        assert_eq!(proxy_for(api, env(&[("HTTP_PROXY", "http://p:3128")])), None);
+        assert_eq!(proxy_for("http://api.example:8787/v1", env(&[("HTTP_PROXY", "http://p:3128")])), Some("http://p:3128".into()));
+        assert_eq!(proxy_for(api, env(&[("HTTPS_PROXY", " "), ("ALL_PROXY", "socks5://s:1080")])), Some("socks5://s:1080".into()));
+        // NO_PROXY: the host, a domain it's in (with or without the dot), *, case and spaces ignored
+        let p = |no: &'static str| proxy_for(api, move |k: &str| match k { "HTTPS_PROXY" => Some("http://p:3128".into()), "NO_PROXY" => Some(no.into()), _ => None });
+        assert_eq!(p("testsrc.com"), None);
+        assert_eq!(p("example.org, .TESTSRC.com"), None);
+        assert_eq!(p("*"), None);
+        assert_eq!(p(",notsrc.com"), Some("http://p:3128".into()));
+        assert_eq!(proxy_for("https://cdn.testsrc.com", env(&[("HTTPS_PROXY", "http://p:1"), ("no_proxy", "testsrc.com")])), None);
+        // loopback never goes through a proxy, whatever the port, user or IPv6 brackets
+        for local in ["http://127.0.0.1:8787/v1", "http://localhost/v1", "http://u:pw@LOCALHOST:1", "http://[::1]:8787/v1", "http://a.localhost/"] {
+            assert_eq!(proxy_for(local, env(&[("HTTP_PROXY", "http://p:3128"), ("ALL_PROXY", "http://p:3128")])), None, "{local}");
+        }
+        assert_eq!(proxy_for("http://[2001:db8::1]:80/v1", env(&[("HTTP_PROXY", "http://p:3128")])), Some("http://p:3128".into()));
+        assert_eq!(proxy_for("not a url", env(&[("HTTPS_PROXY", "http://p:3128")])), None);
+    }
+
     use super::*;
 
     #[test]
