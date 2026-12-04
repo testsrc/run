@@ -16,6 +16,10 @@ This repo is the open-source part:
 
 The test files and their fact sheets aren't in this repo. They come from the testsrc API with a token.
 
+Working workflows for libvlc, FFmpeg and a command-line player, run every week: [testsrc/examples](https://github.com/testsrc/examples).
+Docs: [testsrc.com/docs/integrate](https://testsrc.com/docs/integrate) (setup), [testsrc.com/docs/api](https://testsrc.com/docs/api)
+(the API and the MCP server), [testsrc.com/llms.txt](https://testsrc.com/llms.txt) (for coding assistants).
+
 ## Quick start: testsrc in CI in five minutes
 
 1. **Get a token** at [testsrc.com/account](https://testsrc.com/account) (sign in with GitHub). Open-source
@@ -88,6 +92,7 @@ control, where the action has no cap:
 | `retries` | `0` | Play a failing case again, up to 3 times. A pass on a retry counts, and the first failure stays in the report as INFO. `1` suits real-time players (libvlc, GStreamer, mpv) on a shared CI machine, which can drop a late frame. |
 | `runner-version` | `latest` | A runner version, like `0.2.0`. |
 | `out` | `testsrc-results` | Where `results.json`, `report.xml` and each case's events go. |
+| `api` | `https://testsrc.com/v1` | The API base URL. |
 
 Outputs: `snapshot`, `results`, `junit`, `failed` (how many cases failed, crashed or hung, not counting expected
 failures), and `run-url` (the run's
@@ -127,6 +132,25 @@ and engine: the job summary then says which cases newly fail and which got fixed
 and sound the player made are never sent. With a company token, neither are the player's log lines: the action
 removes them from what it sends (`GET /v1/usage` says `upload_logs: false`). Other tokens' log lines are kept without
 anything that looks like a secret and without the user name in home paths.
+
+## Where the results show
+
+- **The job:** its summary lists each case that failed and the checks it failed. `testsrc-results/` has
+  `results.json`, `report.xml` (JUnit) and each case's events.
+- **[testsrc.com/account/runs](https://testsrc.com/account/runs):** every uploaded run, its failed cases with their
+  checks, the player's last log lines and a timeline of what it did, and what newly fails or got fixed since the
+  previous run.
+- **[testsrc.com/account/dashboard](https://testsrc.com/account/dashboard):** for each repository, branch and
+  engine, every case run by run, the engine version each run used next to the newest one testsrc tests, and the
+  expected failures and exclusions your repository chose.
+- **Your coding assistant**, through the MCP server at `https://testsrc.com/mcp` with the same token. It lists and
+  reads runs, compares two, gives a case's history and facts, and proposes a `testsrc.lock` edit:
+
+  ```sh
+  claude mcp add --transport http testsrc https://testsrc.com/mcp --header "Authorization: Bearer $TESTSRC_TOKEN"
+  ```
+
+  The tools are listed in [the API reference](https://testsrc.com/docs/api#mcp).
 
 ## Players
 
@@ -203,6 +227,25 @@ curl -fsSL -H "Authorization: Bearer $TESTSRC_TOKEN" -o testsrc \
 Or build it: `cd client && cargo build --release --locked -p testsrc` (releases are built with Rust 1.95). Nothing
 else is needed at build time: the players are loaded at run time.
 
+### Without a token
+
+From runner 0.4.0, `testsrc run` on your own machine works before you sign in. With `TESTSRC_TOKEN` unset, it asks
+testsrc for a try token, keeps it for its 24 hours, and plays the starter cases when you name none:
+
+```sh
+./testsrc run --player ffmpeg
+```
+
+A try token fetches the starter cases only, and its runs aren't sent back. To download the runner without a token
+of your own, ask for one first (`POST /v1/try`, also 24 hours):
+
+```sh
+export TESTSRC_TOKEN=$(curl -fsS -X POST https://testsrc.com/v1/try | jq -r .token)
+```
+
+Behind a proxy, the runner uses `HTTPS_PROXY` and `NO_PROXY` (from 0.4.0). In CI the runner never asks for a try
+token: there it needs a real one.
+
 ## What is open, what isn't
 
 The runner (frame-code reader, checker, player adapters) and the action are open source (MIT), so you can read exactly
@@ -211,8 +254,13 @@ sheets are testsrc's work and come through the API with a token, under the tests
 your repo, ship them in your test suite and attach them to bug reports; don't host them as a collection, resell them
 or put them in a dataset.
 
-Open-source projects that test media handling (players, decoders, transcoders, frameworks) get a free token: ask
-at [testsrc.com](https://testsrc.com/#help) with what you'll test and roughly how much.
+Open-source projects that test media handling (players, decoders, transcoders, frameworks) get a free token: sign
+in at [testsrc.com/account](https://testsrc.com/account) and ask there, with what you'll test and roughly how much.
+
+## Questions and bugs
+
+A bug in the runner or the action: open an issue in this repository. Anything else, a token, a case you think is
+wrong, or help with a player that fails: [testsrc.com/#contact](https://testsrc.com/#contact).
 
 ## Licence
 
