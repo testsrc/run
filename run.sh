@@ -238,6 +238,11 @@ run() {
   [ -z "${IN_TIME_LIMIT:-}" ] || args+=(--time-limit "$IN_TIME_LIMIT")
   [ -z "${IN_PLAYER_VERSION:-}" ] || args+=(--player-version "$IN_PLAYER_VERSION")
   [ -z "${IN_LOCK_FILE:-}" ] || args+=(--lock "$IN_LOCK_FILE")
+  case "${IN_RETRIES:-0}" in
+    0) ;;
+    [1-3]) args+=(--retries "$IN_RETRIES") ;;
+    *) die "retries: 0 to 3, not ${IN_RETRIES}" ;;
+  esac
 
   local rc=0
   "$bin" "${args[@]}" || rc=$?

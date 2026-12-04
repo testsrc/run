@@ -251,6 +251,11 @@ pub fn check(events: &[Value], expect: &Value) -> Vec<Line> {
             return res.0;
         };
         let beeps: Vec<f64> = audio["beeps"].as_array().map(|a| a.iter().map(num).collect()).unwrap_or_default();
+        if ex.get("silence").and_then(Value::as_bool) == Some(true) {
+            // digital silence: nothing to count, and nothing may be heard
+            res.add(beeps.is_empty(), "beeps", format!("{} beeps, digital silence expected", beeps.len()), false);
+            return res.0;
+        }
         let want = num(&ex["duration_s"]).ceil() as i64; // one at the start of every started second
         let tol = num(&ex["av_tol_ms"]);
         // as for video, the first second is start-up and reported apart: the grid comes from beeps 1 and on

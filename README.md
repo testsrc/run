@@ -19,7 +19,7 @@ The test files and their fact sheets aren't in this repo. They come from the tes
 ## Quick start: testsrc in CI in five minutes
 
 1. **Get a token** at [testsrc.com/account](https://testsrc.com/account) (sign in with GitHub). Open-source
-   projects get one free, on request. Companies start with a 14-day evaluation token.
+   projects request one free on the same page. Companies start with a 14-day evaluation token.
 2. **Add it to your repo** as a secret named `TESTSRC_TOKEN`: Settings > Secrets and variables > Actions >
    New repository secret.
 3. **Copy a template** into `.github/workflows/`:
@@ -85,6 +85,7 @@ control, where the action has no cap:
 | `time-limit` | | Minutes after which the runner stops and keeps what it has: the cases played are in the report, the rest are marked not run, and the job fails saying so. Set it a few minutes below the job's `timeout-minutes`: a job GitHub stops at its limit (6 hours by default) loses its report. Needs runner 0.3.0. |
 | `player-version` | | Your player's version as you name it (`1.4.2`, a build number), kept in `results.json`. Needs runner 0.3.0. |
 | `upload` | `true` | Send `results.json` to testsrc when the run ends: your account's Runs page keeps the history (180 days), and the summary says what broke or got fixed since the last run on the branch. `false`: the results stay in the job. With a company token the player's log lines are never sent. |
+| `retries` | `0` | Play a failing case again, up to 3 times. A pass on a retry counts, and the first failure stays in the report as INFO. `1` suits real-time players (libvlc, GStreamer, mpv) on a shared CI machine, which can drop a late frame. |
 | `runner-version` | `latest` | A runner version, like `0.2.0`. |
 | `out` | `testsrc-results` | Where `results.json`, `report.xml` and each case's events go. |
 
