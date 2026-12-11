@@ -15,6 +15,8 @@ pub struct CaseResult {
     pub trace: Value,
     /// On the lock file's list of expected failures: reported, but a failure doesn't fail the run
     pub expected: bool,
+    /// Played off the clock (`--fast`: the case has no timing check). Absent in real time.
+    pub unsynced: bool,
 }
 
 impl CaseResult {
@@ -44,12 +46,43 @@ impl CaseResult {
         if self.expected {
             v["expected"] = true.into();
         }
+        if self.unsynced {
+            v["realtime"] = false.into();
+        }
         if let Some(t) = self.trace.as_object() {
             for (k, x) in t {
                 v[k] = x.clone();
             }
         }
         v
+    }
+}
+
+impl CaseResult {
+    /// A result as to_json wrote it (results.json), for `testsrc merge`. The warnings are derived from the checks, and
+    /// `log` and `events` are the trace of a case that didn't pass.
+    pub fn from_json(v: &Value) -> Result<CaseResult, String> {
+        let id = v["id"].as_str().ok_or("a result without an id")?.to_string();
+        let status = v["status"].as_str().and_then(|s| STATUSES.iter().find(|k| **k == s)).ok_or_else(|| format!("{id}: unknown status {}", v["status"]))?;
+        let mut checks = vec![];
+        for c in v["checks"].as_array().into_iter().flatten() {
+            let s = match c[0].as_str() {
+                Some("PASS") => testsrc_core::Status::Pass,
+                Some("WARN") => testsrc_core::Status::Warn,
+                Some("FAIL") => testsrc_core::Status::Fail,
+                Some("INFO") => testsrc_core::Status::Info,
+                _ => return Err(format!("{id}: a check with status {}", c[0])),
+            };
+            checks.push(Line { status: s, what: c[1].as_str().unwrap_or("").into(), detail: c[2].as_str().unwrap_or("").into() });
+        }
+        let mut trace = serde_json::Map::new();
+        for k in ["log", "events"] {
+            if !v[k].is_null() {
+                trace.insert(k.into(), v[k].clone());
+            }
+        }
+        Ok(CaseResult { id, status, wall: v["wall"].as_f64().unwrap_or(0.0), player: v["player"].as_str().map(String::from), checks,
+                        trace: if trace.is_empty() { Value::Null } else { Value::Object(trace) }, expected: v["expected"] == true, unsynced: v["realtime"] == false })
     }
 }
 
@@ -110,6 +143,35 @@ pub fn now_passing(results: &[CaseResult]) -> Vec<&CaseResult> {
     results.iter().filter(|r| r.expected && r.status == "pass").collect()
 }
 
+/// The detail of a held-back case's one check; held_back() finds them by it
+const HELD: &str = "held back: ";
+
+/// A long case a default run left out (main.rs): skipped, with why, so no report reads it as played
+pub fn held_back_result(id: &str, secs: f64) -> CaseResult {
+    CaseResult { id: id.into(), status: "skipped", wall: 0.0, player: None, trace: Value::Null, expected: false, unsynced: false,
+                 checks: vec![Line { status: testsrc_core::Status::Info, what: "run".into(),
+                                     detail: format!("{HELD}the source lasts {}, longer than {} s. {HOW_TO_INCLUDE}", length(secs), crate::api::LONG_SECS) }] }
+}
+
+/// How to play the cases a default run holds back
+pub const HOW_TO_INCLUDE: &str = "Include them with --long (long: true in the action), or name a case by its full id.";
+
+/// "5 h", "30 min", "150 s": a length in the way people say it
+pub fn length(secs: f64) -> String {
+    let n = |x: f64| if (x - x.round()).abs() < 0.05 { format!("{}", x.round()) } else { format!("{x:.1}") };
+    if secs >= 3600.0 { format!("{} h", n(secs / 3600.0)) } else if secs >= 600.0 || (secs >= 60.0 && secs % 60.0 == 0.0) { format!("{} min", n(secs / 60.0)) } else { format!("{} s", n(secs)) }
+}
+
+/// The cases a default run held back because their source is long
+pub fn held_back(results: &[CaseResult]) -> Vec<&CaseResult> {
+    results.iter().filter(|r| r.status == "skipped" && r.checks.first().is_some_and(|l| l.detail.starts_with(HELD))).collect()
+}
+
+/// "3 held back (longer than 120 s)": the count, as the console, the summary and results.json say it
+pub fn held_back_line(n: usize) -> String {
+    format!("{n} held back (longer than {} s)", crate::api::LONG_SECS)
+}
+
 pub const STATUSES: [&str; 5] = ["pass", "fail", "crash", "hang", "skipped"];
 
 /// How many cases ended each way, then how many of the passes have warnings ("with warnings"), and how many of the
@@ -120,6 +182,7 @@ pub fn counts(results: &[CaseResult]) -> Vec<(&'static str, usize)> {
     c.push(("with warnings", warned(results).len()));
     c.push(("expected failures", expected_failures(results).len()));
     c.push(("expected but passed", now_passing(results).len()));
+    c.push(("held back", held_back(results).len()));
     c
 }
 
@@ -159,6 +222,11 @@ pub fn github_summary(results: &[CaseResult], player: &str, snapshot: &str, test
     let mut md = format!("### testsrc: {player}, snapshot {snapshot}\n\n{}\n\n", line.join(", "));
     if !tested.is_empty() {
         md += &format!("{}\n\n", tested.replace('|', "\\|"));
+    }
+    let held = held_back(results);
+    if !held.is_empty() {
+        md += &format!("**{}, not played:** {}. {HOW_TO_INCLUDE}\n\n", held_back_line(held.len()),
+                       held.iter().map(|r| format!("`{}`", r.id)).collect::<Vec<_>>().join(", "));
     }
     let w = warned(results);
     if !w.is_empty() {
@@ -216,11 +284,22 @@ pub fn utc_now() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_case_played_off_the_clock_says_so() {
+        let mut c = CaseResult { id: "a".into(), status: "pass", wall: 1.0, player: None, checks: vec![], trace: Value::Null, expected: false, unsynced: false };
+        assert!(c.to_json().get("realtime").is_none(), "real time is the default and isn't written");
+        c.unsynced = true;
+        assert_eq!(c.to_json()["realtime"], false);
+        assert!(CaseResult::from_json(&c.to_json()).unwrap().unsynced, "kept through testsrc merge");
+        c.unsynced = false;
+        assert!(!CaseResult::from_json(&c.to_json()).unwrap().unsynced);
+    }
+
     use super::*;
     use testsrc_core::Status;
 
     fn r(id: &str, status: &'static str, checks: Vec<(Status, &str, &str)>) -> CaseResult {
-        CaseResult { id: id.into(), status, wall: 6.2, player: Some("p".into()), trace: Value::Null, expected: false,
+        CaseResult { id: id.into(), status, wall: 6.2, player: Some("p".into()), trace: Value::Null, expected: false, unsynced: false,
                      checks: checks.into_iter().map(|(s, w, d)| Line { status: s, what: w.into(), detail: d.into() }).collect() }
     }
 
@@ -326,7 +405,40 @@ mod tests {
     #[test]
     fn counts_in_order() {
         assert_eq!(counts(&sample()), vec![("pass", 2), ("fail", 1), ("crash", 1), ("hang", 0), ("skipped", 1), ("with warnings", 1),
-                                           ("expected failures", 0), ("expected but passed", 0)]);
+                                           ("expected failures", 0), ("expected but passed", 0), ("held back", 0)]);
+    }
+
+    #[test]
+    fn held_back_cases_are_skipped_and_counted_apart() {
+        let mut s = sample();
+        s.push(held_back_result("edge/long-file.flac", 18000.0));
+        s.push(held_back_result("duration/x.mp4", 1800.0));
+        assert!(counts(&s).contains(&("held back", 2)) && counts(&s).contains(&("skipped", 3)));
+        // a plain skipped case isn't one of them
+        assert_eq!(held_back(&s).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["edge/long-file.flac", "duration/x.mp4"]);
+        assert_eq!(s[5].checks[0].detail, "held back: the source lasts 5 h, longer than 120 s. Include them with --long (long: true in the action), or name a case by its full id.");
+        assert_eq!(held_back_line(2), "2 held back (longer than 120 s)");
+        let md = github_summary(&s, "p", "2026-11-11", "");
+        assert!(md.contains("**2 held back (longer than 120 s), not played:** `edge/long-file.flac`, `duration/x.mp4`. Include them with --long"));
+        assert!(!github_summary(&sample(), "p", "2026-11-11", "").contains("held back"));
+        assert_eq!(junit(&s, "t").matches("<skipped message=\"held back: ").count(), 2);
+        assert_eq!([length(5.0), length(150.0), length(300.0), length(1800.0), length(18000.0), length(90.0)], ["5 s", "150 s", "5 min", "30 min", "5 h", "90 s"]);
+    }
+
+    #[test]
+    fn a_result_survives_results_json() {
+        let mut all = sample();
+        all.push(held_back_result("duration/x.mp4", 1800.0));
+        all[0].expected = true;
+        all[0].trace = trace(&[json!({"t": "log", "level": "error", "msg": "boom"}), json!({"t": "exit", "code": 1})]);
+        for r in &all {
+            let j = r.to_json();
+            let back = CaseResult::from_json(&j).unwrap();
+            assert_eq!(back.to_json(), j, "{}", r.id);
+            assert_eq!((back.status, back.expected, back.wall), (r.status, r.expected, r.wall));
+        }
+        assert!(CaseResult::from_json(&json!({"id": "a", "status": "bogus"})).is_err());
+        assert!(CaseResult::from_json(&json!({"status": "pass"})).is_err());
     }
 
     #[test]

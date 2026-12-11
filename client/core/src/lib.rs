@@ -13,7 +13,7 @@ pub mod pyfmt;
 pub mod reader;
 
 pub use beeps::find_beeps;
-pub use check::{check, Line, Status};
+pub use check::{check, needs_clock, Line, Status};
 pub use code::{crc8, decode_bits, encode, Orientation};
 pub use colour::{diagnose_colour, Matrix, Range};
 pub use frame::{Pixels, RgbFrame, YuvFrame};

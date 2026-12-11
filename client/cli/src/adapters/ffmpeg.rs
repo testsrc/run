@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -11,22 +12,28 @@ use regex::Regex;
 use serde_json::{json, Value};
 use testsrc_core::{find_beeps, pyfmt, Reader, RgbFrame};
 
+use crate::evidence::{Layout, Shot, Shots};
+
 const RATE: u32 = 44100;
 
-pub fn play(path: &str, width: u32) -> Vec<Value> {
-    play_with("ffmpeg", "ffprobe", path, width)
+pub fn play(path: &str, width: u32, shots: Option<PathBuf>) -> Vec<Value> {
+    play_with("ffmpeg", "ffprobe", path, width, shots)
 }
 
 /// `play` with the two programs named, so a test can put fakes in their place.
-fn play_with(ffmpeg: &str, ffprobe: &str, path: &str, width: u32) -> Vec<Value> {
+fn play_with(ffmpeg: &str, ffprobe: &str, path: &str, width: u32, shots: Option<PathBuf>) -> Vec<Value> {
     let t0 = Instant::now();
     let mut events = vec![];
-    // either program missing: one message saying what to install, not a failure further on
-    if let Err(e) = Command::new(ffmpeg).arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status() {
+    // either program missing: one message saying what to install, not a failure further on. One `-version` run
+    // answers both that and the version for the report
+    let (ver, ran) = version(ffmpeg);
+    if let Err(e) = ran {
         return super::not_installed("ffmpeg", "ffmpeg", &format!("can't run {ffmpeg}: {e}"));
     }
     let probed = Command::new(ffprobe)
-        .args(["-v", "error", "-show_entries", "format=duration:stream=codec_type:stream_disposition=attached_pic", "-of", "json", path])
+        .args(["-v", "error", "-show_entries",
+               "format=duration:stream=codec_type,width,height,sample_aspect_ratio:stream_disposition=attached_pic:stream_side_data",
+               "-of", "json", path])
         .output();
     let probe = match probed {
         Ok(o) => serde_json::from_slice::<Value>(&o.stdout).unwrap_or(json!({})),
@@ -38,7 +45,7 @@ fn play_with(ffmpeg: &str, ffprobe: &str, path: &str, width: u32) -> Vec<Value> 
         .filter_map(|s| s["codec_type"].as_str()).collect();
     // none for a file that doesn't declare one: unknown, not 0
     let duration = probe["format"]["duration"].as_str().and_then(|d| d.parse::<f64>().ok());
-    events.push(json!({"t": "meta", "player": version(ffmpeg), "duration": duration}));
+    events.push(json!({"t": "meta", "player": ver, "duration": duration}));
     let has_audio = types.contains(&"audio");
 
     if !types.contains(&"video") {
@@ -58,16 +65,23 @@ fn play_with(ffmpeg: &str, ffprobe: &str, path: &str, width: u32) -> Vec<Value> 
 
     // what a player does: apply SAR for display, convert to RGB
     let chain = format!("scale={width}:-2,scale=iw*sar:ih,setsar=1,format=rgb24");
-    let first = Command::new(ffmpeg)
-        .args(["-v", "info", "-i", path, "-vf", &format!("{chain},showinfo"), "-frames:v", "1", "-f", "null", "-"])
-        .output().map(|o| String::from_utf8_lossy(&o.stderr).into_owned()).unwrap_or_default();
-    let size = Regex::new(r" s:(\d+)x(\d+)").unwrap();
-    let Some(c) = size.captures(&first) else {
-        events.push(json!({"t": "log", "level": "error", "msg": "ffmpeg found no picture size"}));
-        events.push(json!({"t": "exit", "code": 1, "wall": 0.0}));
-        return events;
+    // the size of the converted picture: from ffprobe's when that is enough (a plain picture: square pixels, no
+    // rotation), else by decoding the first frame
+    let (w, h) = match size_from_probe(&probe, width) {
+        Some(wh) => wh,
+        None => {
+            let first = Command::new(ffmpeg)
+                .args(["-v", "info", "-i", path, "-vf", &format!("{chain},showinfo"), "-frames:v", "1", "-f", "null", "-"])
+                .output().map(|o| String::from_utf8_lossy(&o.stderr).into_owned()).unwrap_or_default();
+            let size = Regex::new(r" s:(\d+)x(\d+)").unwrap();
+            let Some(c) = size.captures(&first) else {
+                events.push(json!({"t": "log", "level": "error", "msg": "ffmpeg found no picture size"}));
+                events.push(json!({"t": "exit", "code": 1, "wall": 0.0}));
+                return events;
+            };
+            (c[1].parse().unwrap(), c[2].parse().unwrap())
+        }
     };
-    let (w, h): (usize, usize) = (c[1].parse().unwrap(), c[2].parse().unwrap());
 
     let afile = std::env::temp_dir().join(format!("testsrc-a-{}.s16", std::process::id()));
     let mut cmd = Command::new(ffmpeg);
@@ -105,10 +119,18 @@ fn play_with(ffmpeg: &str, ffprobe: &str, path: &str, width: u32) -> Vec<Value> 
     });
     let mut out = child.stdout.take().unwrap();
     let (mut reader, mut frames) = (Reader::new(), vec![]);
+    let mut shots = shots.map(Shots::new);
     let mut buf = vec![0u8; w * h * 3];
     while out.read_exact(&mut buf).is_ok() {
         let n = frames.len();
-        frames.push(reader.read(&RgbFrame::new(&buf, w, h), n % 25 == 0));
+        let r = reader.read(&RgbFrame::new(&buf, w, h), n % 25 == 0);
+        if let Some(s) = shots.as_mut() {
+            s.see(n, r.code, Shot { raw: buf.clone(), w, h, layout: Layout::Rgb { bpp: 3, stride: w * 3, order: "rgb" } });
+        }
+        frames.push(r);
+    }
+    if let Some(s) = shots {
+        s.finish();
     }
     let status = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
     let (vpts, aframes, logs) = drain.join().unwrap_or_default();
@@ -177,8 +199,10 @@ fn first_audio_pts(ffprobe: &str, path: &str) -> Option<f64> {
 }
 
 /// "ffmpeg 7.1.5-0+deb13u1", from the first line of `ffmpeg -version`.
-fn version(ffmpeg: &str) -> String {
-    Command::new(ffmpeg).arg("-version").output().ok()
+/// "ffmpeg 9.0.2" (the bare name when the version line isn't readable) and whether the program ran at all.
+fn version(ffmpeg: &str) -> (String, std::io::Result<()>) {
+    let out = Command::new(ffmpeg).arg("-version").stderr(Stdio::null()).output();
+    let name = out.as_ref().ok()
         .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next().map(String::from))
         .and_then(|l| l.strip_prefix("ffmpeg version ").map(|v| {
             let v = v.split_whitespace().next().unwrap_or(v);
@@ -186,7 +210,29 @@ fn version(ffmpeg: &str) -> String {
             let v = v.strip_prefix('n').filter(|r| r.starts_with(|c: char| c.is_ascii_digit())).unwrap_or(v);
             format!("ffmpeg {v}")
         }))
-        .unwrap_or_else(|| "ffmpeg".into())
+        .unwrap_or_else(|| "ffmpeg".into());
+    (name, out.map(|_| ()))
+}
+
+/// The size `scale={width}:-2,scale=iw*sar:ih` gives the first video stream, worked out from what ffprobe said
+/// about it: only for a picture with square pixels and no side data (a rotation, a display matrix), where the
+/// answer is the width asked for and the height scaled to it, made even. None when it can't be sure.
+fn size_from_probe(probe: &Value, width: u32) -> Option<(usize, usize)> {
+    // exactly one video stream, and not cover art: with several, which one ffmpeg maps and sizes is its business
+    let mut videos = probe["streams"].as_array()?.iter().filter(|s| s["codec_type"] == "video");
+    let v = videos.next().filter(|_| videos.next().is_none())?;
+    if v["disposition"]["attached_pic"].as_i64().unwrap_or(0) != 0 {
+        return None;
+    }
+    if v["side_data_list"].as_array().is_some_and(|l| !l.is_empty()) {
+        return None;
+    }
+    if !matches!(v["sample_aspect_ratio"].as_str(), None | Some("1:1")) {
+        return None;
+    }
+    let (iw, ih) = (v["width"].as_u64().filter(|&w| w > 0)?, v["height"].as_u64().filter(|&h| h > 0)?);
+    let h = ((ih as f64 * width as f64 / iw as f64 / 2.0).round() as usize * 2).max(2);
+    Some((width as usize, h))
 }
 
 fn s16(raw: &[u8]) -> Vec<i16> {
@@ -311,7 +357,7 @@ exit 0
   *frame=pts_time*) echo 3.9935;;
 esac"#);
         let ffmpeg = fake(&d, "ffmpeg", FAKE_FFMPEG);
-        let ev = play_with(&ffmpeg, &ffprobe, "x.mp4", 64);
+        let ev = play_with(&ffmpeg, &ffprobe, "x.mp4", 64, None);
         let of = |t: &str| ev.iter().filter(|e| e["t"] == t).collect::<Vec<_>>();
         assert_eq!(ev[0]["player"], "ffmpeg 9.0.2");
         assert_eq!(ev[0]["duration"], 6.0065);
@@ -332,26 +378,59 @@ esac"#);
         let probe = |kinds: &str| fake(&d, "ffprobe", &format!("echo '{{\"format\":{{}},\"streams\":[{kinds}]}}'"));
         let ffmpeg = fake(&d, "ffmpeg", "echo '[mov @ 0x1] [error] no stream' >&2; head -c 4 /dev/zero; exit 3");
         let audio = r#"{"codec_type":"audio","disposition":{}}"#;
-        let ev = play_with(&ffmpeg, &probe(audio), "x.mka", 64);
+        let ev = play_with(&ffmpeg, &probe(audio), "x.mka", 64, None);
         assert_eq!(ev[0]["duration"], Value::Null);
         assert_eq!(ev[1]["t"], "audio");
         assert_eq!(ev[2]["msg"], "[mov @ 0x1] [error] no stream");
         assert_eq!(ev.last().unwrap()["code"], 3);
         // a video stream whose first picture gives no size
-        let ev = play_with(&ffmpeg, &probe(r#"{"codec_type":"video","disposition":{}}"#), "x.mp4", 64);
+        let ev = play_with(&ffmpeg, &probe(r#"{"codec_type":"video","disposition":{}}"#), "x.mp4", 64, None);
         assert_eq!(ev[1]["msg"], "ffmpeg found no picture size");
         assert_eq!(ev[2]["code"], 1);
         // ffmpeg that can't run: the decode step reports it
         let nope = d.join("nope").to_string_lossy().into_owned();
-        assert_eq!(version(&nope), "ffmpeg");
-        let ev = play_with(&nope, &probe(r#"{"codec_type":"video","disposition":{}}"#), "x.mp4", 64);
+        assert_eq!(version(&nope).0, "ffmpeg");
+        let ev = play_with(&nope, &probe(r#"{"codec_type":"video","disposition":{}}"#), "x.mp4", 64, None);
         assert_eq!(ev[1]["setup"], true);
         assert!(ev[1]["msg"].as_str().unwrap().starts_with(&format!("can't run {nope}: ")), "{}", ev[1]);
         // no ffprobe: said before anything else
-        let ev = play_with(&ffmpeg, &nope, "x.mp4", 64);
+        let ev = play_with(&ffmpeg, &nope, "x.mp4", 64, None);
         assert_eq!((ev[0]["player"].as_str(), ev[1]["setup"].as_bool()), (Some("ffmpeg"), Some(true)));
         assert!(ev[1]["msg"].as_str().unwrap().contains("Put ffmpeg and ffprobe 5.1 or later on PATH"));
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn the_size_comes_from_ffprobe_only_for_a_plain_picture() {
+        let probe = |v: Value| json!({"streams": [{"codec_type": "audio"}, v]});
+        let plain = json!({"codec_type": "video", "width": 1920, "height": 1080, "sample_aspect_ratio": "1:1"});
+        assert_eq!(size_from_probe(&probe(plain), 640), Some((640, 360)));
+        let odd = json!({"codec_type": "video", "width": 1000, "height": 563});
+        assert_eq!(size_from_probe(&probe(odd), 640), Some((640, 360)), "made even, no pixel aspect given");
+        let wide = json!({"codec_type": "video", "width": 720, "height": 576, "sample_aspect_ratio": "16:15"});
+        assert_eq!(size_from_probe(&probe(wide), 640), None, "non-square pixels: ask ffmpeg");
+        let turned = json!({"codec_type": "video", "width": 1920, "height": 1080, "side_data_list": [{"rotation": -90}]});
+        assert_eq!(size_from_probe(&probe(turned), 640), None);
+        assert_eq!(size_from_probe(&probe(json!({"codec_type": "video"})), 640), None, "no size said");
+        assert_eq!(size_from_probe(&json!({}), 640), None);
+        // two video streams, or cover art: not sure which one ffmpeg sizes
+        let two = json!({"streams": [{"codec_type": "video", "width": 1920, "height": 1080}, {"codec_type": "video", "width": 320, "height": 240}]});
+        assert_eq!(size_from_probe(&two, 640), None);
+        let cover = probe(json!({"codec_type": "video", "width": 600, "height": 600, "disposition": {"attached_pic": 1}}));
+        assert_eq!(size_from_probe(&cover, 640), None);
+    }
+
+    /// Heights measured with ffmpeg 9.0.2 (`-vf scale=640:-2`, the testsrc-runner:matrix image) for these input
+    /// sizes, so the arithmetic in `size_from_probe` is held to what ffmpeg really does.
+    #[test]
+    fn the_even_height_is_what_ffmpegs_scale_gives() {
+        for (iw, ih, h) in [(853, 480, 360), (1001, 563, 360), (719, 405, 360), (1279, 721, 360), (642, 362, 360), (1920, 1080, 360),
+                            (1440, 1080, 480), (720, 576, 512), (352, 288, 524), (3440, 1440, 268), (7680, 4320, 360), (1366, 768, 360),
+                            (321, 241, 480), (4096, 2160, 338), (2048, 1080, 338), (1024, 1025, 640), (641, 641, 640), (100, 333, 2132),
+                            (15, 7, 298)] {
+            let p = json!({"streams": [{"codec_type": "video", "width": iw, "height": ih}]});
+            assert_eq!(size_from_probe(&p, 640), Some((640, h)), "{iw}x{ih}");
+        }
     }
 
     #[test]

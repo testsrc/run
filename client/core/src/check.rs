@@ -236,11 +236,14 @@ pub fn check(events: &[Value], expect: &Value) -> Vec<Line> {
     let first = errs.first().map(|e| format!(", first: {}", pyfmt::prefix(&py_str(&e["msg"]), 100))).unwrap_or_default();
     res.add(errs.len() as i64 <= max_errs, "log", format!("{} error lines{first}", errs.len()), true);
 
-    // (a file whose timestamps jump declares the whole span: duration_not_judged)
+    // (a file whose timestamps jump declares the whole span: duration_not_judged; a file whose timeline starts late may
+    // also be reported as start + span: duration_also_s)
     if let Some(d) = some(meta, "duration").map(num).filter(|_| ex.get("duration_not_judged").and_then(Value::as_bool) != Some(true)) {
-        res.add((d - num(&ex["duration_s"])).abs() <= num(&ex["duration_tol_s"]), "duration",
-                format!("player reports {d:.3} s, expected {} +/- {}", py_str(&ex["duration_s"]), py_str(&ex["duration_tol_s"])),
-                false);
+        let tol = num(&ex["duration_tol_s"]);
+        let also = ex.get("duration_also_s").filter(|v| v.is_number()).map(num);
+        let ok = (d - num(&ex["duration_s"])).abs() <= tol || also.is_some_and(|a| (d - a).abs() <= tol);
+        let or = also.map(|a| format!(" or {}", py_str(&serde_json::json!(a)))).unwrap_or_default();
+        res.add(ok, "duration", format!("player reports {d:.3} s, expected {}{or} +/- {}", py_str(&ex["duration_s"]), py_str(&ex["duration_tol_s"])), false);
     }
 
     let audio = events.iter().find(|e| kind(e) == "audio");
@@ -496,6 +499,51 @@ pub fn check(events: &[Value], expect: &Value) -> Vec<Line> {
     res.0
 }
 
+/// Whether `check` could judge this case's timing: a frame's timestamp, audio against video, or the beeps of an
+/// audio-only file. A case for which this is false is judged on what was shown (frames, order, picture, colour), the
+/// exit and the log, whatever the speed of playback, so a runner may play it faster than real time (`--fast`).
+/// It mirrors the conditions in `check`; where it can't tell (no fact sheet, no frame rate) it answers true.
+pub fn needs_clock(ex: &Value) -> bool {
+    if !ex.is_object() {
+        return true;
+    }
+    if ex.get("outcome").and_then(Value::as_str) == Some("may-refuse") {
+        return false; // only the exit and the frames' order are judged
+    }
+    // audio-only: the beeps are judged against a one-second grid, and a silent file still needs the audio recorded
+    if ex.get("frames").is_none() {
+        return true;
+    }
+    // a damaged file is judged on the frames it shows (timestamps and a/v sync are skipped in `check`)
+    if ex.get("damaged").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    let fps = num(&ex["fps"]);
+    if fps.is_nan() || fps <= 0.0 {
+        return true;
+    }
+    let want: Vec<i64> = match ex.get("codes").and_then(Value::as_array) {
+        Some(rs) => rs.iter().flat_map(|r| int(&r[0])..=int(&r[1])).collect(),
+        None => (int(&ex["first_code"])..int(&ex["first_code"]) + int(&ex["frames"])).collect(),
+    };
+    // timestamps: judged once more than one frame is due after the first second
+    let steady = match ex.get("frame_times").and_then(Value::as_array) {
+        Some(ts) => ts.iter().filter(|t| num(t) >= 1.0).count().min(want.len()),
+        None => want.iter().filter(|&&c| c as f64 >= fps).count(),
+    };
+    if steady > 1 {
+        return true;
+    }
+    // a/v sync: judged when the file has beeps and a frame lands on one after the first
+    match ex.get("beep_every_frames") {
+        Some(e) => {
+            let every = int(e);
+            every <= 0 || want.iter().any(|&c| c != 0 && c.rem_euclid(every) == 0)
+        }
+        None => false,
+    }
+}
+
 fn split_ratio(s: &str) -> (i64, i64) {
     let mut it = s.split(':').map(|p| p.trim().parse::<i64>().unwrap_or(1));
     (it.next().unwrap_or(1), it.next().unwrap_or(1))
@@ -510,6 +558,70 @@ mod tests {
         assert_eq!(ranges(&[1]), "1");
         assert_eq!(ranges(&[1, 2, 3, 7, 9, 10]), "1-3, 7, 9-10");
         assert_eq!(ranges(&[1, 3, 5, 7, 9, 11, 13, 15]), "1, 3, 5, 7, 9, 11 ...");
+    }
+
+    #[test]
+    fn needs_clock_follows_what_check_judges() {
+        use serde_json::json;
+        let clean = json!({"frames": 180, "first_code": 0, "fps": 30.0});
+        assert!(needs_clock(&clean), "timestamps after the first second");
+        let mut damaged = clean.clone();
+        damaged["damaged"] = json!(true);
+        assert!(!needs_clock(&damaged));
+        damaged["beep_every_frames"] = json!(30);
+        assert!(!needs_clock(&damaged), "a/v sync is skipped for a damaged file");
+        // under a second: no steady frames, so no timestamps check
+        assert!(!needs_clock(&json!({"frames": 20, "first_code": 0, "fps": 30.0})));
+        // with beeps, a frame on the second beep is judged
+        assert!(needs_clock(&json!({"frames": 20, "first_code": 0, "fps": 30.0, "beep_every_frames": 10})));
+        assert!(!needs_clock(&json!({"frames": 8, "first_code": 0, "fps": 30.0, "beep_every_frames": 10})));
+        // the file's own frame times
+        assert!(needs_clock(&json!({"frames": 3, "first_code": 0, "fps": 30.0, "frame_times": [0.0, 1.5, 2.0]})));
+        assert!(!needs_clock(&json!({"frames": 3, "first_code": 0, "fps": 30.0, "frame_times": [0.0, 0.5, 2.0]})));
+        // audio only, no fact sheet, no frame rate: can't tell, so the clock
+        assert!(needs_clock(&json!({"duration_s": 6})));
+        assert!(needs_clock(&json!({"frames": 20, "first_code": 0})));
+        assert!(needs_clock(&json!(null)));
+        assert!(!needs_clock(&json!({"outcome": "may-refuse"})));
+    }
+
+    /// What `needs_clock` promises: where it says no, `check` judges nothing about time, however wrong the times are.
+    #[test]
+    fn a_case_without_a_clock_is_never_failed_on_time() {
+        use serde_json::json;
+        let timing = |lines: &[Line]| lines.iter().filter(|l| l.status == Status::Fail && ["timestamps", "a/v sync", "beeps"].contains(&l.what.as_str()))
+            .map(|l| l.what.clone()).collect::<Vec<_>>();
+        let events = |frames: i64, step: f64| {
+            let mut e = vec![json!({"t": "meta", "player": "p", "duration": frames as f64 / 30.0})];
+            for c in 0..frames {
+                // times that are wrong in every way: out of step, backwards, a long way off
+                let pts = if c % 2 == 0 { c as f64 * step } else { 40.0 - c as f64 * step };
+                e.push(json!({"t": "frame", "code": c, "pts": pts, "orient": "none", "box": [0, 0, 640, 360]}));
+            }
+            e.push(json!({"t": "audio", "start": 3.0, "beeps": [0.7, 2.9, 3.3, 9.0]}));
+            e.push(json!({"t": "exit", "code": 0, "wall": 1.0}));
+            e
+        };
+        let base = |frames: i64| json!({"frames": frames, "first_code": 0, "fps": 30.0, "orientation": "none", "display_aspect": "16:9",
+                                        "duration_s": frames as f64 / 30.0, "duration_tol_s": 0.15, "beep_every_frames": 30, "av_offset_ms": 0, "av_tol_ms": 20});
+        // damaged, with beeps: no clock
+        let mut damaged = base(180);
+        damaged["damaged"] = json!(true);
+        assert!(!needs_clock(&damaged));
+        assert_eq!(timing(&check(&events(180, 0.2), &damaged)), Vec::<String>::new());
+        // a short clip without a frame on a second beep
+        let short = base(20);
+        assert!(!needs_clock(&short));
+        assert_eq!(timing(&check(&events(20, 0.2), &short)), Vec::<String>::new());
+        // may-refuse
+        let refuse = json!({"outcome": "may-refuse", "frames": 180, "first_code": 0});
+        assert!(!needs_clock(&refuse));
+        assert_eq!(timing(&check(&events(180, 0.2), &refuse)), Vec::<String>::new());
+        // the same events do fail on time once the case needs the clock (so the test above can fail)
+        let clean = base(180);
+        assert!(needs_clock(&clean));
+        let failed = timing(&check(&events(180, 0.2), &clean));
+        assert!(failed.contains(&"timestamps".to_string()) && failed.contains(&"a/v sync".to_string()), "{failed:?}");
     }
 
     #[test]

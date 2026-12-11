@@ -8,8 +8,8 @@ inputs:
     description: A testsrc API token (testsrc.com/account), from a repository secret.
     required: true
   player:
-    description: "libvlc, ffmpeg, gstreamer, mpv, or cmd (any player through its command line: set `command`)."
-    default: libvlc
+    description: "libvlc, ffmpeg, gstreamer, mpv, or cmd (any player through its command line: set `command`). Required: there is no default."
+    required: true
   command:
     description: "For player: cmd. The command line, with {file} for the case's path, like `./build/myplayer --headless {file}`."
     default: ""
@@ -19,8 +19,23 @@ inputs:
   exclude:
     description: Leave out cases whose id starts with one of these (space or new line separated), like duration/.
     default: ""
+  long:
+    description: "true: also play the long cases. A run holds back the cases whose source lasts longer than 120 s (the 5-hour file and the longer files in duration/) and says how many in the summary; a case named by its full id in set always plays. For a weekly or release run, on a job of its own. Needs runner 0.5.0 or later."
+    default: "false"
+  shard:
+    description: "i/n, like 3/20: play only the third of 20 shards of the set. Every case is in exactly one shard, by the SHA-256 of its id, so a matrix of 20 jobs with shard 1/20 to 20/20 plays the set once, about 5% apart in size. Join the shards' results with merge. Needs runner 0.5.0 or later."
+    default: ""
+  merge:
+    description: "Paths or globs of the shards' results.json files (space or new line separated), like shards/*/results.json. The job plays nothing: it joins them into one results.json, JUnit report and summary, fails or passes as a whole run would, and uploads the one run. Set upload: false on the shards. Needs runner 0.5.0 or later."
+    default: ""
+  parallel:
+    description: "Play this many cases at once (1 to 64). The players that run in real time (libvlc, GStreamer, mpv) mostly wait for the clock, so 2 to 4 at once finish a run sooner on a multi-core machine; too many drop frames and fail on timing (retries helps). The report stays in catalog order. mpv needs about 40 MB of /dev/shm per case at once: in Docker, start the container with a bigger --shm-size. Needs runner 0.5.0 or later."
+    default: "1"
+  fast:
+    description: "true: play faster than real time the cases that have no timing check (damaged files, short clips without beeps), with GStreamer and mpv. Cases judged on timestamps, audio against video or beeps still play in real time, and so does every case with libvlc; ffmpeg has no clock. Needs runner 0.5.0 or later."
+    default: "false"
   snapshot:
-    description: "The snapshot to test against. Empty: the one in the lock file, or the latest, written to the lock file. latest: the newest, lock file untouched. Or a date (2026-11-06)."
+    description: "The snapshot to test against. Empty: the one in the lock file, or the latest, written to the lock file. latest: the newest, lock file untouched. Or a snapshot date, as YYYY-MM-DD."
     default: ""
   lock:
     description: "The lock file that pins the snapshot, and lists the expected failures: cases that run and are reported but don't fail the job (needs runner 0.3.0)."
@@ -82,6 +97,11 @@ runs:
         IN_PLAYER: ${{ inputs.player }}
         IN_TIME_LIMIT: ${{ inputs.time-limit }}
         IN_PLAYER_VERSION: ${{ inputs.player-version }}
+        IN_SHARD: ${{ inputs.shard }}
+        IN_MERGE: ${{ inputs.merge }}
+        IN_LONG: ${{ inputs.long }}
+        IN_PARALLEL: ${{ inputs.parallel }}
+        IN_FAST: ${{ inputs.fast }}
         IN_PRIVATE: ${{ github.event.repository.private }}
         IN_RUNNER_ENV: ${{ runner.environment }}
         IN_FORK: ${{ github.event.pull_request.head.repo.fork }}
@@ -127,3 +147,8 @@ runs:
         # a pull request's own head commit: github.sha is then the merge commit GitHub made for the run
         TESTSRC_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         IN_RETRIES: ${{ inputs.retries }}
+        IN_LONG: ${{ steps.resolve.outputs.long }}
+        IN_SHARD: ${{ inputs.shard }}
+        IN_MERGE: ${{ inputs.merge }}
+        IN_PARALLEL: ${{ steps.resolve.outputs.parallel }}
+        IN_FAST: ${{ steps.resolve.outputs.fast }}

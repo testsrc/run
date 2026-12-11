@@ -71,24 +71,62 @@ control, where the action has no cap:
   `runs-on: [self-hosted, linux, x64]`, the players installed, the workflow started by `schedule` or by hand. Never
   let pull requests from forks run there: on a public repository, anyone's pull request would run its code on your
   machine.
-- **Several machines:** one job per prefix (`set: hls/ dash/` on one, `set: edge/` on another).
+- **Several machines:** `shard: 3/20` plays the third of twenty shards of the set, chosen by the SHA-256 of each case's id,
+  so a matrix of 20 jobs plays every case once, within about 6% of each other in size. A last job with `merge:` joins
+  the shards' `results.json` into one report and one upload; see "Splitting a run over jobs" below. Each shard job can also set `parallel`: the merged report is the same, in catalog order.
 - **Without CI:** the runner on its own, below ("Running it on your machine").
+
+## Customise
+
+Which player, which cases, what to leave out, what to expect to fail, when to run and what is cached: all of it is in
+your repository (the workflow and `testsrc.lock`), so the same commit always runs the same way and a change is
+reviewed like any other. testsrc keeps no copy. Several sets on different rhythms, in one workflow, choosing the set
+from `github.event.schedule` (`player` is always set):
+
+```yaml
+on:
+  pull_request:
+  schedule:
+    - cron: "17 3 * * 1,4"   # Monday and Thursday, UTC: set A
+    - cron: "17 3 * * 0"     # Sunday, UTC: set B
+# ...
+        with:
+          player: ffmpeg
+          set: ${{ github.event.schedule == '17 3 * * 0' && env.SET_B || github.event_name == 'pull_request' && 'starter' || env.SET_A }}
+```
+
+Schedules are UTC, only the default branch runs them, GitHub may delay or drop a run at busy times, and it disables
+the schedules of a public repository after 60 days without activity. The full example, with a monthly `all` on a
+self-hosted runner, is [`scheduled-sets.yml` in testsrc/examples](https://github.com/testsrc/examples/blob/main/.github/workflows/scheduled-sets.yml).
+
+Caching: in a private repository the action caches the files (`actions/cache`, keyed by snapshot, set and `exclude`, for sets
+smaller than `all`); on GitHub's hosted runners a warm run of 30 cases took about 45 seconds against about 2 minutes
+cold. In a public repository nothing is cached and each case's files are deleted once played, since anyone's pull
+request can restore a public repository's cache. GitHub keeps 10 GB of cache per repository and evicts an entry not
+used for 7 days.
+
+Every setting, with where it lives and the YAML to paste: [testsrc.com/docs/customise](https://testsrc.com/docs/customise).
 
 ## The action's inputs
 
 | Input | Default | |
 | --- | --- | --- |
 | `token` | (required) | A testsrc token, from a secret. |
-| `player` | `libvlc` | `libvlc`, `ffmpeg`, `gstreamer`, `mpv`, or `cmd` for any player through its command line. |
+| `player` | (required) | The player you test: `libvlc`, `ffmpeg`, `gstreamer`, `mpv`, or `cmd` for any player through its command line. No default: a run without it stops at once and lists these. |
 | `command` | | For `cmd`: the command line, `{file}` for the case's path. |
 | `set` | `starter` | `starter` (10 general cases, plus up to 10 that testsrc's own matrix finds your engine getting wrong; a few minutes), case ids and prefixes (`starter hls/ edge/rotation-90-display-matrix.mp4`), or `all`, which needs a company token. On GitHub's hosted runners: at most 30 cases and 2 GB, and not `all`. |
 | `exclude` | | Prefixes to leave out, like `duration/` (the long files). |
-| `snapshot` | | Empty: the one in `testsrc.lock`, or the latest, written to `testsrc.lock`. `latest`: the newest, lock untouched. Or a date: `2026-11-06`. |
+| `long` | `false` | A run holds back the cases whose source lasts longer than 120 s (the 5-hour file and the longer files in `duration/`) and says how many in the summary: `N held back (longer than 120 s)`. `true` plays them too, for a weekly or release run on a job of its own. A case named by its full id in `set` always plays. Needs runner 0.5.0 or later. |
+| `shard` | | `i/n`, like `3/20`: play only the third of 20 shards of `set`. Every case is in exactly one shard (`int(sha256(id), 16) % n + 1`), so a matrix over `1/20` to `20/20` plays the set once. Needs runner 0.5.0 or later. |
+| `merge` | | Paths or globs of the shards' `results.json` (`shards/*/results.json`). The job plays nothing: it joins them into one `results.json`, JUnit report and summary, passes or fails as a whole run would, and uploads the one run. Set `upload: false` on the shards. Needs runner 0.5.0 or later. |
+| `snapshot` | | Empty: the one in `testsrc.lock`, or the latest, written to `testsrc.lock`. `latest`: the newest, lock untouched. Or a snapshot date, as `YYYY-MM-DD`. |
 | `lock` | `testsrc.lock` | Where the snapshot is pinned, and the [expected failures](#expected-failures) listed. |
 | `report-only` | `false` | `true`: failures become warnings and the job passes. Errors (a bad token, an unknown case, a limit reached mid-run) still fail it, after the report. |
 | `time-limit` | | Minutes after which the runner stops and keeps what it has: the cases played are in the report, the rest are marked not run, and the job fails saying so. Set it a few minutes below the job's `timeout-minutes`: a job GitHub stops at its limit (6 hours by default) loses its report. Needs runner 0.3.0. |
 | `player-version` | | Your player's version as you name it (`1.4.2`, a build number), kept in `results.json`. Needs runner 0.3.0. |
 | `upload` | `true` | Send `results.json` to testsrc when the run ends: your account's Runs page keeps the history (180 days), and the summary says what broke or got fixed since the last run on the branch. `false`: the results stay in the job. With a company token the player's log lines are never sent. |
+| `parallel` | `1` | Play this many cases at once (1 to 64). Real-time players (libvlc, GStreamer, mpv) mostly wait for the clock, so 2 to 4 at once finish sooner on a multi-core machine; too many drop frames and fail on timing, so raise it a step at a time. The report stays in catalog order. mpv needs about 40 MB of `/dev/shm` per case at once: in Docker, give the container `--shm-size` of 40 MB times `parallel`. Needs runner 0.5.0 or later. |
+| `fast` | `false` | `true`: play the cases that have no timing check faster than real time, with GStreamer and mpv: damaged files, and short clips with no timestamps or audio sync to judge. Cases judged on timestamps, audio against video or beeps still play in real time, and so does every case with libvlc; ffmpeg has no clock. Needs runner 0.5.0 or later. |
 | `retries` | `0` | Play a failing case again, up to 3 times. A pass on a retry counts, and the first failure stays in the report as INFO. `1` suits real-time players (libvlc, GStreamer, mpv) on a shared CI machine, which can drop a late frame. |
 | `runner-version` | `latest` | A runner version, like `0.2.0`. |
 | `out` | `testsrc-results` | Where `results.json`, `report.xml` and each case's events go. |
@@ -98,14 +136,66 @@ Outputs: `snapshot`, `results`, `junit`, `failed` (how many cases failed, crashe
 failures), and `run-url` (the run's
 page on testsrc, when it was uploaded with a token tied to an account).
 
-The runner is cached per version. On a private repository the files are cached too, per snapshot and set, so a run
+The runner is cached per version. On a private repository the files are cached too, per snapshot, set and `exclude`, so a run
 downloads nothing on a cache hit (it still asks the API for the runner's version and the catalog). On a public
-repository, and for `set: all`, nothing is cached and each case's files are deleted once it has played: a public
-repository's cache can be restored by anyone's pull request, and every case doesn't fit the cache or the disk.
+repository, nothing is cached and each case's files are deleted once it has played: a public repository's cache can be
+restored by anyone's pull request. `set: all` (self-hosted runners only) isn't kept in `actions/cache`, which can't
+hold it, but in a folder on the machine that lasts between runs: `TESTSRC_CACHE` if the runner sets it, else
+`$RUNNER_TOOL_CACHE/testsrc`, else `~/.cache/testsrc`. Its files are kept (no `--discard`), so a second full run on the
+snapshot downloads nothing; plan the disk for the whole snapshot and delete the folders of old snapshots yourself.
 
 If the API stops a run part-way (the daily quota, an evaluation token's 30 cases), or `time-limit` is reached, the
 cases already played are in the report and the summary, the ones left are marked skipped, and the job fails with the
 reason.
+
+## Splitting a run over jobs
+
+A full run of a real-time player is many hours of machine time. `shard` splits it over a matrix of jobs and `merge`
+joins the results in a last job. The shards upload nothing (`upload: false`) and report only (`report-only: true`):
+the merge job sends the one run to testsrc, so the Runs page shows one run, and decides pass or fail.
+
+```yaml
+jobs:
+  play:
+    runs-on: [self-hosted, linux, x64]
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: testsrc/run@v1
+        with:
+          token: ${{ secrets.TESTSRC_TOKEN }}
+          player: libvlc
+          set: all
+          shard: ${{ matrix.shard }}/20
+          upload: false
+          report-only: true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shard-${{ matrix.shard }}
+          path: testsrc-results/results.json
+  merge:
+    needs: play
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { pattern: shard-*, path: shards }
+      - uses: testsrc/run@v1
+        with:
+          token: ${{ secrets.TESTSRC_TOKEN }}
+          player: libvlc      # the shards' player
+          merge: shards/*/results.json
+```
+
+The merge refuses results that aren't one run (another runner, snapshot, engine or player version, a case twice, a
+shard missing), so a shard job that died fails the merge instead of passing as a complete run. All shards share one
+token, which the API limits to a number of requests a minute (1,500 for the company tokens a full run needs): a full
+run makes about 20,000 requests, so a cold one takes at least about 15 minutes however many shards play it. The full recipe is at
+[testsrc.com/docs/runs](https://testsrc.com/docs/runs#split-a-full-run-across-machines).
 
 ## What a run records
 
@@ -179,11 +269,12 @@ runner build yet.
 ## Snapshots and `testsrc.lock`
 
 The files come in snapshots named by date. A snapshot never changes once published, so a pinned snapshot gives
-the same files, facts and verdicts on every run. New cases arrive in new snapshots. `testsrc.lock` holds the one
-your repo tests against:
+the same files, facts and verdicts on every run. New cases arrive in new snapshots: the current snapshot and its
+cases are on [testsrc.com/docs/catalog](https://testsrc.com/docs/catalog). `testsrc.lock` holds the one your repo tests
+against:
 
 ```toml
-snapshot = "2026-11-06"
+snapshot = "YYYY-MM-DD"
 ```
 
 `examples/update-lock.yml` opens a pull request once a month that moves it to the newest snapshot, with the cases
@@ -197,7 +288,7 @@ A case your player fails today, and that you don't mean to fix this week, can go
 failure doesn't fail the job:
 
 ```toml
-snapshot = "2026-11-06"
+snapshot = "YYYY-MM-DD"
 expected = [
   "edge/rotation-90-display-matrix.mp4",  # we ignore the display matrix: issue 412
   "hls/",                                 # HLS lands next quarter

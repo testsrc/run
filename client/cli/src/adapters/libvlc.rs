@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use testsrc_core::{find_beeps, pyfmt, Matrix, Range, Reader, RgbFrame, YuvFrame};
 
+use crate::evidence::{Layout, Shot, Shots};
+
 const RATE: u32 = 44100;
 const ENDED: c_int = 6;
 const ERROR: c_int = 7;
@@ -247,6 +249,29 @@ pub struct Options {
     pub capture: Capture,
     pub matrix: Matrix,
     pub range: Range,
+    /// libvlc's log level in the logfile: 0 keeps errors only, as a run does; 2 (debug) is the whole log, for
+    /// `--evidence`. The runner reads the " error:" lines either way
+    pub verbose: u8,
+    /// `--evidence`: where the player process leaves the few pictures that might show the problem
+    pub shots: Option<std::path::PathBuf>,
+}
+
+/// libvlc's log level with `--evidence`: debug
+pub const EVIDENCE_VERBOSE: u8 = 2;
+
+/// The options libvlc is started with
+pub fn args(logfile: &str, verbose: u8) -> Vec<String> {
+    // --no-spu: VLC blends subtitles into the picture the callback gets, over the frame code (once a font is
+    // installed). The other adapters read the decoded picture alone, and so does this one.
+    ["--quiet", "--intf=dummy", "--aout=amem", "--no-video-title-show", "--no-osd", "--no-spu", "--avcodec-hw=none", "--file-logging"]
+        .iter().map(|a| a.to_string())
+        .chain([format!("--logfile={logfile}"), format!("--log-verbose={verbose}")]).collect()
+}
+
+/// Whether a log line is an error line: its second word is "error:" (module, then level). At level 0 the logfile has
+/// error lines only; at debug level a message can mention " error:" in its text.
+fn is_error_line(line: &str, verbose: u8) -> bool {
+    if verbose == 0 { line.contains(" error:") } else { line.split_whitespace().nth(1) == Some("error:") }
 }
 
 pub fn play(path: &str, logfile: &str, o: &Options) -> Vec<Value> {
@@ -254,16 +279,13 @@ pub fn play(path: &str, logfile: &str, o: &Options) -> Vec<Value> {
         Ok(l) => l,
         Err(e) => return vec![json!({"t": "meta", "player": "libvlc"}), json!({"t": "log", "level": "error", "msg": e})],
     };
-    // --no-spu: VLC blends subtitles into the picture the callback gets, over the frame code (once a font is
-    // installed). The other adapters read the decoded picture alone, and so does this one.
-    let args: Vec<CString> = ["--quiet", "--intf=dummy", "--aout=amem", "--no-video-title-show", "--no-osd", "--no-spu",
-                              "--avcodec-hw=none", "--file-logging", &format!("--logfile={logfile}"), "--log-verbose=0"]
-        .iter().map(|a| CString::new(*a).unwrap()).collect();
+    let args: Vec<CString> = args(logfile, o.verbose).iter().map(|a| CString::new(a.as_str()).unwrap()).collect();
     let argv: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
     let abs = std::fs::canonicalize(path).map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_string()).unwrap_or(path.into());
     let cpath = CString::new(abs).unwrap();
     let (tx, rx) = mpsc::channel::<(i64, usize, usize, Vec<u8>)>();
     let (capture, matrix, range) = (o.capture, o.matrix, o.range);
+    let mut shots = o.shots.clone().map(Shots::new);
     let worker = std::thread::spawn(move || {
         let (mut reader, mut out, mut last, mut held) = (Reader::new(), vec![], None, 0usize);
         for (n, (clk, w, h, raw)) in rx.into_iter().enumerate() {
@@ -281,7 +303,15 @@ pub fn play(path: &str, logfile: &str, o: &Options) -> Vec<Value> {
             last = r.code;
             let mut e = json!({"t": "frame", "pts": clk as f64 / 1e6});
             e.as_object_mut().unwrap().extend(r.to_json().as_object().unwrap().clone());
+            if let Some(s) = shots.as_mut() {
+                let layout = if capture == Capture::Rgb { Layout::Rgb { bpp: 3, stride: w * 3, order: "rgb" } } else { Layout::Yuv { matrix, range } };
+                s.see(out.len(), r.code, Shot { raw, w, h, layout });
+            }
             out.push(e);
+        }
+        // the player has stopped: the pictures are written here, on the reader's thread
+        if let Some(s) = shots {
+            s.finish();
         }
         (out, held)
     });
@@ -363,7 +393,7 @@ pub fn play(path: &str, logfile: &str, o: &Options) -> Vec<Value> {
     }
     if let Ok(log) = std::fs::read(logfile) {
         for line in String::from_utf8_lossy(&log).lines() {
-            if line.contains(" error:") {
+            if is_error_line(line, o.verbose) {
                 events.push(json!({"t": "log", "level": "error", "msg": line.trim().trim_start_matches('\u{feff}')}));
             }
         }

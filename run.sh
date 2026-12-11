@@ -12,8 +12,12 @@
 # reported, but don't fail the job; one that passes gets a notice, to take it off the list.
 # set: all needs a company token. On GitHub's hosted runners a job plays at most HOSTED_MAX_CASES cases and
 # HOSTED_MAX_MB of files, and never all: they are for fast checks; a full run belongs on a self-hosted runner.
-# The media is cached only for private repositories and sets smaller than all;
-# otherwise each case's files are deleted once played (--discard), so the disk holds one case at a time.
+# The media is cached (actions/cache) only for private repositories and sets smaller than all; otherwise each case's
+# files are deleted once played (--discard), so the disk holds one case at a time. set: all runs only on self-hosted
+# runners, which keep the media between runs in a folder of their own ($TESTSRC_CACHE, else $RUNNER_TOOL_CACHE/testsrc,
+# else ~/.cache/testsrc), with no --discard: the second full run on the snapshot downloads nothing. Two exceptions
+# give --discard: a public repository (unless the machine sets TESTSRC_CACHE), and a disk too small for what the job
+# still has to download.
 # The token goes to curl on stdin, never on a command line.
 # Needs bash, curl, jq and sha256sum: all on GitHub's Linux and Windows runners (Git Bash on Windows).
 # Outside Actions, set GITHUB_OUTPUT, GITHUB_STEP_SUMMARY, RUNNER_OS, RUNNER_ARCH and RUNNER_TEMP yourself.
@@ -22,6 +26,7 @@ set -euo pipefail
 API=${TESTSRC_API:-https://testsrc.com/v1}
 MIN_RUNNER=0.2.0   # the first runner with --discard and results kept when the API stops a run
 VERSIONS_RUNNER=0.3.0   # the first with --time-limit, --player-version and --lock (expected failures)
+NEW_RUNNER=0.5.0   # the first with long, parallel, fast, shard and merge: clap refuses their flags before it writes results.json
 older() { [ "$1" != "$2" ] && [ "$(printf '%s\n' "$1" "$2" | sort -V | head -1)" = "$1" ]; }   # is $1 before $2
 API=${API%/}
 # GitHub's hosted runners: fast checks only. The whole catalog is many hours of real-time playback per player and many
@@ -52,6 +57,8 @@ auth() { printf 'Authorization: Bearer %s\n' "$TESTSRC_TOKEN"; }
 
 resolve() {
   need curl; need jq; need sha256sum
+  [ -n "${IN_PLAYER:-}" ] || die "no player: set the player input to the player you test, one of libvlc, ffmpeg, gstreamer, mpv, cmd (cmd: any player through its command line, set command too). There is no default: player: libvlc"
+  case "$IN_PLAYER" in libvlc|ffmpeg|gstreamer|mpv|cmd) ;; *) die "player must be libvlc, ffmpeg, gstreamer, mpv or cmd, not ${IN_PLAYER}" ;; esac
   if [ -z "${TESTSRC_TOKEN:-}" ]; then
     if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && { [ "${IN_FORK:-}" = true ] || [ "${IN_ACTOR:-}" = "dependabot[bot]" ]; }; then
       echo "::notice title=testsrc::No token on this pull request (GitHub gives pull requests from forks and Dependabot no secrets), so testsrc didn't run. It runs on the branch once merged."
@@ -61,7 +68,6 @@ resolve() {
     die "no token: the token input is empty. Make a token at https://testsrc.com/account (sign in with GitHub), add it as a repository secret named TESTSRC_TOKEN (Settings > Secrets and variables > Actions), and pass it: token: \${{ secrets.TESTSRC_TOKEN }}"
   fi
   out skip false
-  case "${IN_PLAYER:-libvlc}" in libvlc|ffmpeg|gstreamer|mpv|cmd) ;; *) die "player must be libvlc, ffmpeg, gstreamer, mpv or cmd, not ${IN_PLAYER}" ;; esac
   local limit="${IN_TIME_LIMIT:-}" pver="${IN_PLAYER_VERSION:-}"
   limit=${limit//[[:space:]]/}
   if [ -n "$limit" ]; then
@@ -69,6 +75,12 @@ resolve() {
       || die "time-limit is in minutes, like 25, not $limit. Set it a few minutes below the job's timeout-minutes"
   fi
   [[ $pver != *$'\n'* ]] || die "player-version must be one line, like 1.4.2 or \${{ github.ref_name }}"
+  local shard="${IN_SHARD:-}"
+  shard=${shard//[[:space:]]/}
+  if [ -n "$shard" ]; then
+    [[ $shard =~ ^([0-9]+)/([0-9]+)$ ]] && [ $((10#${BASH_REMATCH[1]})) -ge 1 ] && [ $((10#${BASH_REMATCH[1]})) -le $((10#${BASH_REMATCH[2]})) ] \
+      || die "shard is i/n with 1 <= i <= n, like 3/20 (the third of twenty shards), not $shard"
+  fi
 
   # the snapshot: an input, the lock file, or the latest (then written to the lock file)
   local snap="${IN_SNAPSHOT:-}" lock="${IN_LOCK:-testsrc.lock}" note=""
@@ -105,8 +117,27 @@ resolve() {
     esac
   fi
   # the media in actions/cache only where nobody else can restore it (a private repository) and where it fits
-  # (not all); otherwise nothing is kept and the runner deletes each case's files once played
-  if [ "${IN_PRIVATE:-}" = true ] && [ "$set" != all ]; then out media-cache true; out discard false; else out media-cache false; out discard true; fi
+  # (not all); otherwise nothing is kept and the runner deletes each case's files once played. The exception is all,
+  # which only self-hosted runners play (a hosted one was refused above): the media stays in a folder on the machine
+  # (a hosted runner's $RUNNER_TEMP is gone with the job), checked against its SHA-256 on every run
+  local media
+  media="$RUNNER_TEMP/testsrc/media"
+  if [ "$set" = all ]; then
+    # kept between runs only where it can't leak: the machine named its own folder (TESTSRC_CACHE), or the repository is
+    # private. A public (or unknown) repository's pull requests run code on this machine, and the media is gated: it
+    # is deleted after each case, as everywhere else
+    local own=${TESTSRC_CACHE:-}
+    media=${TESTSRC_CACHE:-${RUNNER_TOOL_CACHE:+$RUNNER_TOOL_CACHE/testsrc}}
+    media=${media:-${HOME:-$RUNNER_TEMP}/.cache/testsrc}
+    out media-cache false
+    if [ -n "$own" ] || [ "${IN_PRIVATE:-}" = true ]; then out discard false
+    else
+      out discard true
+      echo "::notice title=testsrc::set: all on a public repository deletes each case's files once played, so the machine keeps no media. A machine that keeps media for it sets TESTSRC_CACHE itself."
+    fi
+  elif [ "${IN_PRIVATE:-}" = true ]; then out media-cache true; out discard false
+  else out media-cache false; out discard true
+  fi
 
   # the runner for this job's OS
   local ver="${IN_RUNNER_VERSION:-latest}" m target
@@ -129,6 +160,21 @@ resolve() {
     fi
     limit="" pver="" lock=""
   fi
+  # the inputs of a newer runner: fast, long and parallel only change how a run goes, so an older runner runs without them,
+  # with a warning (long: it has no hold, so it plays every file); shard and merge change what is played, so the job
+  # stops (dropping shard would play the whole set in every job)
+  local long="${IN_LONG:-}" parallel="${IN_PARALLEL:-}" fast="${IN_FAST:-}"
+  if older "$ver" "$NEW_RUNNER"; then
+    local why="needs runner $NEW_RUNNER or later; runner $ver"
+    [ -z "$shard" ] || die "shard $why would play the whole set in every job. Pass runner-version: latest (or $NEW_RUNNER or later)"
+    [ -z "${IN_MERGE:-}" ] || die "merge $why can't merge results. Pass runner-version: latest (or $NEW_RUNNER or later)"
+    if [ "$long" = true ]; then echo "::warning title=testsrc::long $why has no hold on long files, so it plays them all."; long=""; fi
+    case "$parallel" in [2-9]|[1-5][0-9]|6[0-4]) echo "::warning title=testsrc::parallel $why plays one case at a time."; parallel="" ;; esac
+    if [ "$fast" = true ]; then echo "::warning title=testsrc::fast $why plays in real time."; fast=""; fi
+  fi
+  out long "$long"
+  out parallel "$parallel"
+  out fast "$fast"
   out lock-file "$lock"
   out time-limit "$limit"
   out player-version "$pver"
@@ -141,8 +187,8 @@ resolve() {
   out runner-sha256 "$(jq -r --arg t "$target" '.files[] | select(.target == $t) | .sha256' <<<"$m")"
   out runner-name "$(jq -r --arg t "$target" '.files[] | select(.target == $t) | .name' <<<"$m")"
   out runner-dir "$(path "$RUNNER_TEMP/testsrc/runner/$ver/$target")"
-  out media-dir "$(path "$RUNNER_TEMP/testsrc/media")"
-  out set-key "$(printf '%s|%s' "${IN_SET:-starter}" "${IN_EXCLUDE:-}" | sha256sum | cut -c1-16)"
+  out media-dir "$(path "$media")"
+  out set-key "$(printf '%s|%s|%s' "${IN_SET:-starter}" "${IN_EXCLUDE:-}" "$shard" | sha256sum | cut -c1-16)"
   echo "testsrc: snapshot $snap, runner $ver for $target"
 }
 
@@ -201,13 +247,42 @@ upload() {
 hosted_limits() {
   local bin=$1 listing n mb gb player=()
   shift
-  if "$bin" list --help 2>/dev/null | grep -q -- '--player'; then player=(--player "${IN_PLAYER:-libvlc}"); fi
+  if "$bin" list --help 2>/dev/null | grep -q -- '--player'; then player=(--player "${IN_PLAYER}"); fi
   listing=$("$bin" list "${player[@]}" "$@") || die "can't list the cases (see the runner's message above)"
   read -r n mb gb < <(awk '$5 == "MB" { n++; mb += $4 } END { printf "%d %.0f %.1f\n", n, mb, mb / 1000 }' <<<"$listing")
   if [ "$n" -gt "$HOSTED_MAX_CASES" ] || [ "$mb" -gt "$HOSTED_MAX_MB" ]; then
     die "this set is $n cases and $gb GB. On GitHub's hosted runners a job plays at most $HOSTED_MAX_CASES cases and $((HOSTED_MAX_MB / 1000)) GB: pick fewer cases (exclude: duration/ leaves out the long files), or run it on a self-hosted runner. See $FULL_RUNS"
   fi
   echo "testsrc: $n cases, $mb MB (GitHub's hosted runners: up to $HOSTED_MAX_CASES cases and $HOSTED_MAX_MB MB a job)"
+}
+
+# set: all keeps the media on the machine between runs, so before a run: sweep the partial downloads a run that was
+# killed left (over a day old), keep only this snapshot's folder and the newest other one, and check the disk has room
+# for what this job plays (the listed size of each of its cases whose file isn't there yet). With too little room the
+# run deletes each case's files once played (IN_DISCARD), with a warning, instead of failing midway on a full disk.
+tidy_media() {
+  local bin=$1 dir=${TESTSRC_CACHE:-} snap=${TESTSRC_SNAPSHOT:-} d prev="" need free player=()
+  shift
+  [ -d "$dir" ] || return 0
+  find "$dir" -name '*.part' -mmin +1440 -delete 2>/dev/null || true
+  for d in $(cd "$dir" && ls -1 | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' | grep -vxF "$snap" | sort); do
+    [ -z "$prev" ] || rm -rf "${dir:?}/$prev"
+    prev=$d
+  done
+  if "$bin" list --help 2>/dev/null | grep -q -- '--player'; then player=(--player "${IN_PLAYER}"); fi
+  # only this job's cases whose file isn't there yet count: the folder may hold other shards' cases (a pool of machines)
+  local listed
+  listed=$("$bin" list "${player[@]}" "$@") || return 0
+  need=$(while read -r id _ _ mb unit _; do
+    if [ "$unit" = MB ] && [ ! -e "$dir/$snap/$id" ]; then echo "$mb"; fi
+  done <<< "$listed" | awk '{ mb += $1 } END { printf "%d", mb }')
+  free=$(df -Pm "$dir" 2>/dev/null | awk 'NR == 2 { print $4 }') || true
+  [[ ${need:-} =~ ^[0-9]+$ && ${free:-} =~ ^[0-9]+$ ]] || return 0
+  need=$(( need + need / 20 + 500 ))
+  if [ "$free" -lt "$need" ]; then
+    echo "::warning title=testsrc::about $need MB are needed in $dir and $free MB are free: this run deletes each case's files once played (the next run downloads them again). Free some space, or point TESTSRC_CACHE at a bigger disk."
+    IN_DISCARD=true
+  fi
 }
 
 run() {
@@ -229,25 +304,60 @@ run() {
     *) while read -r w; do sel+=("$w"); done < <(words "${IN_SET:-starter}") ;;
   esac
   while read -r w; do sel+=(--exclude "$w"); done < <(words "${IN_EXCLUDE:-}")
-  [ "${IN_HOSTED:-false}" != true ] || hosted_limits "$bin" "${sel[@]}"
+  # this job's share of the selection (runner 0.5.0 or later); the hosted limits count only the share
+  local shard="${IN_SHARD:-}"
+  shard=${shard//[[:space:]]/}
+  [ -z "$shard" ] || sel+=(--shard "$shard")
+  [ -n "${IN_MERGE:-}" ] || [ "${IN_HOSTED:-false}" != true ] || hosted_limits "$bin" "${sel[@]}"
 
-  local o="${IN_OUT:-testsrc-results}" args=(run --player "${IN_PLAYER:-libvlc}")
+  [ -n "${IN_MERGE:-}" ] || [ "${IN_SET:-starter}" != all ] || [ "${IN_DISCARD:-false}" = true ] || tidy_media "$bin" "${sel[@]}"
+
+  local o="${IN_OUT:-testsrc-results}" args=(run --player "${IN_PLAYER}")
   [ -z "${IN_COMMAND:-}" ] || args+=(--command "$IN_COMMAND")
   args+=("${sel[@]}" --out "$o" --junit "$o/report.xml")
   [ "${IN_DISCARD:-false}" != true ] || args+=(--discard)
   [ -z "${IN_TIME_LIMIT:-}" ] || args+=(--time-limit "$IN_TIME_LIMIT")
   [ -z "${IN_PLAYER_VERSION:-}" ] || args+=(--player-version "$IN_PLAYER_VERSION")
   [ -z "${IN_LOCK_FILE:-}" ] || args+=(--lock "$IN_LOCK_FILE")
+  case "${IN_LONG:-false}" in
+    true) args+=(--long) ;;
+    false|"") ;;
+    *) die "long: true or false, not ${IN_LONG}" ;;
+  esac
+  case "${IN_PARALLEL:-1}" in
+    1|"") ;;
+    [2-9]|[1-5][0-9]|6[0-4]) args+=(--parallel "$IN_PARALLEL") ;;
+    *) die "parallel: 1 to 64, not ${IN_PARALLEL}" ;;
+  esac
+  case "${IN_FAST:-false}" in
+    true) args+=(--fast) ;;
+    false|"") ;;
+    *) die "fast: true or false, not ${IN_FAST}" ;;
+  esac
   case "${IN_RETRIES:-0}" in
     0) ;;
     [1-3]) args+=(--retries "$IN_RETRIES") ;;
     *) die "retries: 0 to 3, not ${IN_RETRIES}" ;;
   esac
 
+  # merge: the shards' results.json (paths and globs, space or new line separated) joined into this job's results,
+  # which the rest of this function then treats as a run's: annotations, the failed count, the upload
+  if [ -n "${IN_MERGE:-}" ]; then
+    local files=() pat f
+    shopt -s nullglob
+    while read -r pat; do for f in $pat; do case " ${files[*]-} " in *" $f "*) ;; *) files+=("$f") ;; esac; done; done < <(words "$IN_MERGE")
+    shopt -u nullglob
+    [ "${#files[@]}" -gt 0 ] || die "merge: no results.json found at: $(words "$IN_MERGE" | tr '\n' ' ')"
+    echo "testsrc: merging ${#files[@]} results.json"
+    # a results.json left by an earlier run in this folder must not stand in for a merge that was refused
+    rm -f "$o/results.json" "$o/report.xml"
+    args=(merge "${files[@]}" --out "$o" --junit "$o/report.xml")
+  fi
+
   local rc=0
   "$bin" "${args[@]}" || rc=$?
   [ -z "${IN_LOCK_NOTE:-}" ] || printf '\n%s\n\n' "$IN_LOCK_NOTE" >> "$GITHUB_STEP_SUMMARY"
-  # 0: all passed, 1: failures, 2: stopped (the API refused more, mid-run) with the results so far, or an error
+  # 0: all passed, 1: failures, 2: stopped (the API refused more, mid-run) with the results so far, a case the API had no file for, or an error
   [ "$rc" -le 2 ] && [ -f "$o/results.json" ] || die "the runner stopped with exit code $rc (see its message above)"
 
   out results "$o/results.json"
@@ -268,10 +378,19 @@ run() {
          | "::notice title=testsrc: \(.id) passes::It is on the expected failures in \($lock): take it off the list, so a new failure fails the job."' \
     "$o/results.json"
   if [ "$rc" = 2 ]; then
-    local why left
-    why=$(jq -r '.stopped // "see the runner'"'"'s message above"' "$o/results.json")
-    left=$(jq '[.results[] | select(.status == "skipped" and (.checks[0][2] // "" | startswith("not run")))] | length' "$o/results.json")
-    die "the run stopped early: ${why%.}. $left cases weren't run."
+    local why left lost nlost
+    why=$(jq -r '.stopped // empty' "$o/results.json")
+    # cases the API had no file for (runner 0.5.0 and later): left out, and the run is not a pass
+    lost=$(jq -r '(.missing // []) | .[:10] | join(", ")' "$o/results.json")
+    nlost=$(jq '(.missing // []) | length' "$o/results.json")
+    if [ -n "$why" ]; then
+      left=$(jq '[.results[] | select(.status == "skipped" and (.checks[0][2] // "" | startswith("not run")))] | length' "$o/results.json")
+      die "the run stopped early: ${why%.}. $left case$([ "$left" = 1 ] || echo s) not run."
+    elif [ -n "$lost" ]; then
+      [ "$nlost" -gt 10 ] && lost="$lost and $((nlost - 10)) more (results.json lists them under missing)"
+      die "the API had no file for $nlost case$([ "$nlost" = 1 ] || echo s), left out of the run: $lost"
+    fi
+    die "the runner ended with exit code 2 (see its message above)"
   fi
   if [ "$failed" -gt 0 ] && [ "${IN_REPORT_ONLY:-false}" != true ]; then
     exit 1

@@ -45,13 +45,31 @@ fn api_with(cases: &[&str], fail_at: Option<Fail>, sets: serde_json::Value) -> (
         let name = id.rsplit('/').next().unwrap();
         let body = format!("media of {id}").into_bytes();
         let sha = Sha256::digest(&body).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let mut names = vec![name];
+        let mut shas = serde_json::json!({ name: sha });
+        if id.contains("shared") {
+            // a file the cases of the folder have in common (a playlist's segments)
+            let (dir, seg) = (id.rsplit_once('/').unwrap().0, b"one segment, listed by every case".to_vec());
+            routes.insert(format!("/v1/files/{dir}/seg.ts"), seg.clone());
+            shas["seg.ts"] = Sha256::digest(&seg).iter().map(|b| format!("{b:02x}")).collect::<String>().into();
+            names.push("seg.ts");
+        }
         let facts = serde_json::json!({
-            "id": id, "files": [name], "sha256": {name: sha}, "video": {"codec": "h264", "width": 64, "height": 36},
-            "expect": {"duration_s": 1.0},
+            "id": id, "files": names, "sha256": shas, "video": {"codec": "h264", "width": 64, "height": 36},
+            // an id with "long" in it lasts 5 minutes: the cases a default run holds back
+            "expect": {"duration_s": if id.contains("long") { 300.0 } else if id.contains("late") { 3601.0 } else { 1.0 }},
+            // the content's length; "late" is 1 s of content that starts at 1 h, so its last timestamp says 3601 s
+            "recipe": {"duration_s": if id.contains("long") { 300 } else { 1 }},
+            "container": {"duration_s": if id.contains("late") { 3601.0 } else { 1.0 }},
         });
-        routes.insert(format!("/v1/cases/{id}/facts"), facts.to_string().into_bytes());
-        routes.insert(format!("/v1/files/{id}"), body);
-        entries.push(serde_json::json!({"id": id, "layer": 1, "outcome": "must play", "size_bytes": 10, "files": [name]}));
+        // "gone": the catalog lists it, but its file (or with "nofacts", its fact sheet) answers 404
+        if !id.contains("nofacts") {
+            routes.insert(format!("/v1/cases/{id}/facts"), facts.to_string().into_bytes());
+        }
+        if !id.contains("gone") {
+            routes.insert(format!("/v1/files/{id}"), body);
+        }
+        entries.push(serde_json::json!({"id": id, "layer": 1, "outcome": "must play", "size_bytes": 10, "files": names}));
     }
     // a try token (POST /v1/try, try_token.rs): the test token, for a day
     routes.insert("/v1/try".into(), serde_json::json!({"token": TOKEN, "plan": "try", "expires_in_s": 86400}).to_string().into_bytes());
@@ -111,6 +129,19 @@ fn api_with(cases: &[&str], fail_at: Option<Fail>, sets: serde_json::Value) -> (
                 (_, None) => (404, br#"{"error": "No such thing."}"#.to_vec()),
             };
             let head = format!("HTTP/1.1 {status} X\r\ncontent-length: {}\r\n{retry}connection: close\r\n\r\n", body.len());
+            // a file of a "slow" case arrives a byte every 400 ms, from its own thread (the others are not held up)
+            if status == 200 && path.starts_with("/v1/files/") && path.contains("slow") {
+                std::thread::spawn(move || {
+                    let _ = stream.write_all(head.as_bytes());
+                    for b in body {
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                        if stream.write_all(&[b]).is_err() {
+                            return;
+                        }
+                    }
+                });
+                continue;
+            }
             let _ = stream.write_all(head.as_bytes());
             let _ = stream.write_all(&body);
         }
@@ -125,16 +156,50 @@ fn tmp(name: &str) -> PathBuf {
     d
 }
 
+/// A run with the tests' usual settings: fetch each case just before it plays (`--prefetch 0`, as before the runner
+/// fetched ahead), which keeps the order of requests the older tests count on
 fn run(base: &str, dir: &Path, command: &str, extra: &[&str]) -> Output {
+    run_with(base, dir, command, &["--prefetch", "0"], extra)
+}
+
+/// A run as it is by default: the next cases fetched while one plays
+fn run_ahead(base: &str, dir: &Path, command: &str, extra: &[&str]) -> Output {
+    run_with(base, dir, command, &[], extra)
+}
+
+fn run_with(base: &str, dir: &Path, command: &str, defaults: &[&str], extra: &[&str]) -> Output {
+    run_env(base, dir, command, defaults, extra, &[])
+}
+
+fn run_env(base: &str, dir: &Path, command: &str, defaults: &[&str], extra: &[&str], envs: &[(&str, &str)]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_testsrc"))
+        .envs(envs.iter().copied())
         .args(["run", "--player", "cmd", "--command", command, "--out"])
         .arg(dir.join("out"))
         .arg("--junit").arg(dir.join("report.xml"))
+        .args(defaults)
         .args(extra)
         .env("TESTSRC_API", base).env("TESTSRC_TOKEN", TOKEN).env("TESTSRC_CACHE", dir.join("cache"))
         .env("GITHUB_STEP_SUMMARY", dir.join("summary.md"))
         .env_remove("TESTSRC_SNAPSHOT")
         .output().unwrap()
+}
+
+/// Temporary download files left in the cache
+fn part_files(dir: &Path) -> Vec<String> {
+    let mut found = vec![];
+    let mut todo = vec![dir.join("cache")];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                todo.push(p);
+            } else if p.to_string_lossy().ends_with(".part") {
+                found.push(p.display().to_string());
+            }
+        }
+    }
+    found
 }
 
 fn results(dir: &Path) -> serde_json::Value {
@@ -152,6 +217,60 @@ fn all_pass() {
     let r = results(&dir);
     assert_eq!(r["counts"]["pass"], 3);
     assert_eq!(r["stopped"], serde_json::Value::Null);
+}
+
+// #118: a default run holds back the cases whose source lasts over 120 s, before any download, and says so
+#[test]
+fn long_cases_are_held_back_unless_asked_for() {
+    let ids = ["codec/a.mp4", "duration/long-30m.mp4", "duration/long-5m.mp4", "codec/b.mp4"];
+    let (base, log) = api(&ids, None);
+    let dir = tmp("held");
+    let out = run(&base, &dir, "true {file}", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let r = results(&dir);
+    assert_eq!(r["counts"]["pass"], 2);
+    assert_eq!(r["counts"]["held back"], 2);
+    assert_eq!(r["counts"]["skipped"], 2);
+    assert_eq!(r["long"], false);
+    assert_eq!(r["held_back"], serde_json::json!(["duration/long-30m.mp4", "duration/long-5m.mp4"]));
+    assert_eq!(r["results"][1]["status"], "skipped");
+    assert!(r["results"][1]["checks"][0][2].as_str().unwrap().starts_with("held back: the source lasts 5 min, longer than 120 s"));
+    // no file of a held-back case was requested
+    let seen = log.lock().unwrap().join("\n");
+    assert!(!seen.contains("/files/duration/"), "{seen}");
+    assert!(seen.contains("/files/codec/a.mp4"));
+    // the terminal, the JUnit report and the GitHub summary say it
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("2 held back (longer than 120 s): duration/long-30m.mp4, duration/long-5m.mp4. Include them with --long"), "{stdout}");
+    assert!(std::fs::read_to_string(dir.join("report.xml")).unwrap().contains("<skipped message=\"held back: "));
+    let md = std::fs::read_to_string(dir.join("summary.md")).unwrap();
+    assert!(md.contains("**2 held back (longer than 120 s), not played:** `duration/long-30m.mp4`, `duration/long-5m.mp4`"), "{md}");
+}
+
+#[test]
+fn long_plays_them_and_a_full_id_always_does() {
+    let ids = ["codec/a.mp4", "duration/long-30m.mp4", "duration/long-5m.mp4"];
+    let (base, _) = api(&ids, None);
+    let dir = tmp("long");
+    let out = run(&base, &dir, "true {file}", &["--long"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let r = results(&dir);
+    assert_eq!((r["counts"]["pass"].clone(), r["counts"]["held back"].clone(), r["long"].clone()), (3.into(), 0.into(), true.into()));
+    assert_eq!(r["held_back"], serde_json::json!([]));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("held back (longer"));
+
+    // by its full id, a long case plays without --long; a prefix that reaches it still holds it back
+    let (base, _) = api(&ids, None);
+    let dir = tmp("named");
+    run(&base, &dir, "true {file}", &["duration/long-30m.mp4", "duration/long-5m.mp4"]);
+    let r = results(&dir);
+    assert_eq!((r["counts"]["pass"].clone(), r["counts"]["held back"].clone()), (2.into(), 0.into()));
+    let (base, _) = api(&ids, None);
+    let dir = tmp("prefix");
+    run(&base, &dir, "true {file}", &["duration/", "duration/long-30m.mp4"]);
+    let r = results(&dir);
+    assert_eq!(r["held_back"], serde_json::json!(["duration/long-5m.mp4"]));
+    assert_eq!(r["counts"]["pass"], 1);
 }
 
 // Review of 11 November (#17, should fix 2): an API error mid-run (429 quota, 403 trial limit) made the runner exit
@@ -190,7 +309,46 @@ fn trial_limit_on_a_file_stops_the_rest() {
     assert_eq!(log.lock().unwrap().len(), 3);
     // no half-downloaded file left behind
     assert!(!dir.join("cache/2026-11-06/codec/a.mp4").exists());
-    assert!(!dir.join("cache/2026-11-06/codec/a.mp4.part").exists());
+    assert_eq!(part_files(&dir), Vec::<String>::new());
+}
+
+#[test]
+fn a_missing_file_leaves_out_only_its_case_and_the_run_ends_with_exit_2() {
+    // a 404 for one case's file, or its fact sheet, isn't the end of the run (10 December 2026: a file name the API
+    // couldn't serve stopped a full libvlc run with 978 cases still to play); but a run that left a case out isn't a
+    // pass: exit 2, the ids in results.json, on stdout and in the job summary
+    for (gone, ahead) in [("codec/gone.mp4", false), ("codec/nofacts.mp4", false), ("codec/gone.mp4", true)] {
+        let (base, log) = api(&["codec/a.mp4", gone, "codec/c.mp4"], None);
+        let dir = tmp(&format!("gone-{}-{ahead}", gone.len()));
+        let out = if ahead { run_ahead(&base, &dir, "true {file}", &["--parallel", "2"]) } else { run(&base, &dir, "true {file}", &[]) };
+        assert_eq!(out.status.code(), Some(2), "{gone}: {}", String::from_utf8_lossy(&out.stderr));
+        let r = results(&dir);
+        assert_eq!(r["counts"]["pass"], 2, "{gone}");
+        assert_eq!(r["counts"]["skipped"], 1);
+        assert!(r["stopped"].is_null());
+        assert_eq!(r["missing"], serde_json::json!([gone]));
+        assert_eq!(r["results"][1]["status"], "skipped");
+        assert!(r["results"][1]["checks"][0][2].as_str().unwrap().starts_with("not run: 404 from /"), "{}", r["results"][1]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(&format!("testsrc: {gone} not run: 404 from /")));
+        let line = format!("1 case wasn't run: the API had no file for it: {gone}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains(&line) && err.contains(&line), "{err}");
+        assert!(std::fs::read_to_string(dir.join("summary.md")).unwrap().contains(&format!("**Not run:** {line}")));
+        assert!(log.lock().unwrap().iter().any(|l| l.starts_with("/v1/files/codec/c.mp4")), "the case after it is fetched");
+    }
+}
+
+#[test]
+fn a_run_where_every_case_is_missing_is_exit_2_and_nothing_passes() {
+    let (base, _) = api(&["codec/gone1.mp4", "codec/gone2.mp4", "codec/gone3.mp4"], None);
+    let dir = tmp("all-gone");
+    let out = run(&base, &dir, "true {file}", &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+    let r = results(&dir);
+    assert_eq!(r["counts"]["pass"], 0);
+    assert_eq!(r["counts"]["skipped"], 3);
+    assert_eq!(r["missing"], serde_json::json!(["codec/gone1.mp4", "codec/gone2.mp4", "codec/gone3.mp4"]));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("3 cases weren't run: the API had no file for them: codec/gone1.mp4, codec/gone2.mp4, codec/gone3.mp4"));
 }
 
 #[test]
@@ -551,7 +709,7 @@ fn a_connection_lost_mid_download_is_retried() {
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(results(&dir)["counts"]["pass"], 3);
     assert_eq!(gets_of(&log, "/v1/files/codec/a.mp4"), 2, "the file is fetched again");
-    assert!(!dir.join("cache/2026-11-06/codec/a.mp4.part").exists());
+    assert_eq!(part_files(&dir), Vec::<String>::new());
 }
 
 #[test]
@@ -798,4 +956,644 @@ fn list_without_a_token_asks_for_none() {
     let out = c.args(["list"]).env("TESTSRC_API", &base).env_remove("TESTSRC_TOKEN").env_remove("CI").env_remove("GITHUB_ACTIONS").output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     assert!(!log.lock().unwrap().iter().any(|p| p == "/v1/try"));
+}
+
+// #120: --shard i/n and testsrc merge
+const SHARD_CMD: &str = "case {file} in *bad*) exit 1;; esac";
+
+fn shard_ids() -> Vec<String> {
+    let mut ids: Vec<String> = (1..=24).map(|i| format!("group/case-{i:02}.mp4")).collect();
+    ids.push("group/bad-case.mp4".into());
+    ids.push("duration/long-5m.mp4".into());
+    ids
+}
+
+fn id_list(r: &serde_json::Value) -> Vec<String> {
+    r["results"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap().to_string()).collect()
+}
+
+fn merge_cmd(files: &[PathBuf], out: &Path) -> Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_testsrc"));
+    c.arg("merge").args(files).arg("--out").arg(out).arg("--junit").arg(out.join("report.xml"))
+        .env("GITHUB_STEP_SUMMARY", out.join("summary.md")).env_remove("TESTSRC_TOKEN").env_remove("TESTSRC_API");
+    c.output().unwrap()
+}
+
+/// Run every shard of n against the same API, each in its own directory; (the directories, the exit codes)
+fn run_shards(base: &str, name: &str, n: u32, command: &str) -> (Vec<PathBuf>, Vec<i32>) {
+    let dirs: Vec<PathBuf> = (1..=n).map(|i| tmp(&format!("{name}-{i}"))).collect();
+    let mut codes = vec![];
+    for (k, dir) in dirs.iter().enumerate() {
+        let shard = format!("{}/{n}", k + 1);
+        codes.push(run(base, dir, command, &["--shard", shard.as_str()]).status.code().unwrap());
+    }
+    (dirs, codes)
+}
+
+#[test]
+fn shards_together_play_every_case_once_and_the_long_file_stays_held_back() {
+    let ids = shard_ids();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let (base, log) = api(&refs, None);
+    let (dirs, codes) = run_shards(&base, "split", 3, SHARD_CMD);
+    let mut seen: Vec<String> = vec![];
+    for (k, d) in dirs.iter().enumerate() {
+        let r = results(d);
+        assert_eq!(r["shard"], format!("{}/3", k + 1));
+        assert_eq!(r["selected"], ids.len());
+        assert_eq!(r["positions"].as_array().unwrap().len(), r["results"].as_array().unwrap().len());
+        // each case is where the hash puts it: int(sha256(id), 16) % 3 + 1
+        for id in id_list(&r) {
+            let h = Sha256::digest(id.as_bytes());
+            let rem = h.iter().fold(0u32, |a, &b| (a * 256 + b as u32) % 3);
+            assert_eq!(rem as usize + 1, k + 1, "{id}");
+        }
+        seen.extend(id_list(&r));
+    }
+    seen.sort();
+    let mut want = ids.clone();
+    want.sort();
+    assert_eq!(seen, want, "every case once");
+    // the one case that fails fails its shard only; the long one is held back in its own
+    assert_eq!(codes.iter().filter(|&&c| c == 1).count(), 1, "{codes:?}");
+    assert!(codes.iter().all(|&c| c == 0 || c == 1));
+    let held: Vec<serde_json::Value> = dirs.iter().flat_map(|d| results(d)["held_back"].as_array().unwrap().clone()).collect();
+    assert_eq!(held, [serde_json::json!("duration/long-5m.mp4")]);
+    // every file but the held-back case's was requested once in all: no shard fetched another's
+    let requested = log.lock().unwrap().iter().filter(|p| p.starts_with("/v1/files/")).count();
+    assert_eq!(requested, ids.len() - 1);
+}
+
+#[test]
+fn merging_the_shards_gives_the_run_an_unsharded_one_gives() {
+    let ids = shard_ids();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let (base, _) = api(&refs, None);
+    let whole_dir = tmp("whole");
+    assert_eq!(run(&base, &whole_dir, SHARD_CMD, &[]).status.code(), Some(1));
+    let whole = results(&whole_dir);
+
+    let (dirs, _) = run_shards(&base, "merge", 4, SHARD_CMD);
+    let files: Vec<PathBuf> = dirs.iter().map(|d| d.join("out").join("results.json")).collect();
+    let out_dir = tmp("merged").join("o");
+    let m = merge_cmd(&files, &out_dir);
+    assert_eq!(m.status.code(), Some(1), "a failure in a shard fails the merge: {}", String::from_utf8_lossy(&m.stderr));
+    let merged: serde_json::Value = serde_json::from_slice(&std::fs::read(out_dir.join("results.json")).unwrap()).unwrap();
+    // same cases in the same order, the same verdicts and counts
+    assert_eq!(id_list(&merged), id_list(&whole));
+    assert_eq!(merged["counts"], whole["counts"]);
+    for (a, b) in merged["results"].as_array().unwrap().iter().zip(whole["results"].as_array().unwrap()) {
+        // the checks, without the seconds the run line measures ("exit code 0, 0.05 s"), which differ between two runs
+        let checks = |r: &serde_json::Value| -> Vec<String> {
+            r["checks"].as_array().unwrap().iter().map(|l| {
+                let d = l[2].as_str().unwrap_or_default();
+                let d = if l[1] == "run" { d.split(", ").next().unwrap_or(d) } else { d };
+                format!("{} {} {d}", l[0], l[1])
+            }).collect()
+        };
+        assert_eq!((&a["id"], &a["status"], checks(a)), (&b["id"], &b["status"], checks(b)));
+    }
+    for k in ["runner", "snapshot", "player", "engine", "held_back", "set", "long", "stopped"] {
+        assert_eq!(merged[k], whole[k], "{k}");
+    }
+    assert_eq!(merged["merged_from"], 4);
+    // JUnit and the job summary come from the merged results
+    let junit = std::fs::read_to_string(out_dir.join("report.xml")).unwrap();
+    assert!(junit.starts_with(&format!("<testsuite name=\"testsrc {}\" tests=\"{}\" failures=\"1\">", merged["player"].as_str().unwrap(), ids.len())), "{junit}");
+    let summary = std::fs::read_to_string(out_dir.join("summary.md")).unwrap();
+    assert!(summary.contains("| `group/bad-case.mp4` | fail |") && summary.contains("Merged from 4 shards."), "{summary}");
+    assert!(summary.contains("1 held back (longer than 120 s), not played:** `duration/long-5m.mp4`"), "{summary}");
+    let stdout = String::from_utf8_lossy(&m.stdout);
+    assert!(stdout.contains("merged 4 results.json") && stdout.contains("1 held back"), "{stdout}");
+}
+
+// #250 with #253: shards that each play with --parallel 3 --prefetch 3 merge to what a serial unsharded run gives, and
+// positions stay the catalog's, since the results are stored by index
+#[test]
+fn parallel_prefetching_shards_merge_to_the_serial_unsharded_run() {
+    let ids = shard_ids();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let (base, _) = api(&refs, None);
+    let whole_dir = tmp("pp-whole");
+    assert_eq!(run(&base, &whole_dir, SHARD_CMD, &[]).status.code(), Some(1));
+    let whole = results(&whole_dir);
+
+    let dirs: Vec<PathBuf> = (1..=3).map(|i| tmp(&format!("pp-{i}"))).collect();
+    for (k, dir) in dirs.iter().enumerate() {
+        let shard = format!("{}/3", k + 1);
+        run_ahead(&base, dir, SHARD_CMD, &["--shard", shard.as_str(), "--parallel", "3", "--prefetch", "3"]);
+        let r = results(dir);
+        let positions: Vec<usize> = r["positions"].as_array().unwrap().iter().map(|p| p.as_u64().unwrap() as usize).collect();
+        assert!(positions.windows(2).all(|w| w[0] < w[1]), "{positions:?}");
+        for (p, id) in positions.iter().zip(id_list(&r)) {
+            assert_eq!(whole["results"][*p]["id"], id.as_str());
+        }
+    }
+    let files: Vec<PathBuf> = dirs.iter().map(|d| d.join("out").join("results.json")).collect();
+    let out_dir = tmp("pp-merged").join("o");
+    let m = merge_cmd(&files, &out_dir);
+    assert_eq!(m.status.code(), Some(1), "{}", String::from_utf8_lossy(&m.stderr));
+    let merged: serde_json::Value = serde_json::from_slice(&std::fs::read(out_dir.join("results.json")).unwrap()).unwrap();
+    assert_eq!(id_list(&merged), id_list(&whole));
+    assert_eq!(merged["counts"], whole["counts"]);
+    assert_eq!(merged["held_back"], whole["held_back"]);
+    for (a, b) in merged["results"].as_array().unwrap().iter().zip(whole["results"].as_array().unwrap()) {
+        assert_eq!((&a["id"], &a["status"]), (&b["id"], &b["status"]));
+    }
+}
+
+#[test]
+fn a_merge_of_passing_shards_exits_0_and_a_stopped_shard_makes_it_2() {
+    let ids = ["g/a.mp4", "g/b.mp4", "g/c.mp4", "g/d.mp4", "g/e.mp4", "g/f.mp4"];
+    let (base, _) = api(&ids, None);
+    let (dirs, codes) = run_shards(&base, "pass", 2, "true {file}");
+    assert_eq!(codes, [0, 0]);
+    let files: Vec<PathBuf> = dirs.iter().map(|d| d.join("out").join("results.json")).collect();
+    let ok = merge_cmd(&files, &tmp("m-pass"));
+    assert_eq!(ok.status.code(), Some(0), "{}", String::from_utf8_lossy(&ok.stderr));
+    // shard 1 stops at the API's quota, on its second request after the catalog
+    let (base, _) = api(&ids, fail(3, 429, "quota", "Daily quota used up. It resets at 00:00 UTC."));
+    let d1 = tmp("stop-1");
+    assert_eq!(run(&base, &d1, "true {file}", &["--shard", "1/2"]).status.code(), Some(2));
+    let m = merge_cmd(&[d1.join("out/results.json"), dirs[1].join("out/results.json")], &tmp("m-stop"));
+    assert_eq!(m.status.code(), Some(2), "{}", String::from_utf8_lossy(&m.stderr));
+    assert!(String::from_utf8_lossy(&m.stderr).contains("stopped early: 429"));
+}
+
+#[test]
+fn a_merge_refuses_what_isnt_one_run() {
+    let ids = ["g/a.mp4", "g/b.mp4", "g/c.mp4", "g/d.mp4", "g/e.mp4", "g/f.mp4"];
+    let (base, _) = api(&ids, None);
+    let (dirs, _) = run_shards(&base, "refuse", 3, "true {file}");
+    let files: Vec<PathBuf> = dirs.iter().map(|d| d.join("out").join("results.json")).collect();
+    let refused = |files: &[PathBuf], name: &str| {
+        let out = tmp(name);
+        let m = merge_cmd(files, &out);
+        assert_eq!(m.status.code(), Some(2), "{name}");
+        assert!(!out.join("results.json").exists(), "{name}: nothing written");
+        String::from_utf8_lossy(&m.stderr).to_string()
+    };
+    assert!(refused(&files[..2], "r-missing").contains("shard 3/3 missing: merge needs all 3"));
+    assert!(refused(&[files[0].clone(), files[0].clone(), files[2].clone()], "r-twice").contains("shard 1/3 is in two files"));
+    // another snapshot
+    let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&files[1]).unwrap()).unwrap();
+    doc["snapshot"] = "2026-01-01".into();
+    let other = tmp("r-other").join("results.json");
+    std::fs::write(&other, doc.to_string()).unwrap();
+    let e = refused(&[files[0].clone(), other, files[2].clone()], "r-snapshot");
+    assert!(e.contains("the results differ in snapshot: 2026-11-06 in") && e.contains("2026-01-01"), "{e}");
+    assert!(refused(&[tmp("r-none").join("nothing.json")], "r-nofile").contains("nothing.json"));
+}
+
+#[test]
+fn a_bad_shard_is_refused_before_anything_runs() {
+    let (base, log) = api(&CASES, None);
+    for bad in ["0/3", "4/3", "2", "x/y", "1/0"] {
+        let dir = tmp("badshard");
+        let out = run(&base, &dir, "true {file}", &["--shard", bad]);
+        assert_eq!(out.status.code(), Some(2), "{bad}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--shard"), "{bad}");
+        assert!(!dir.join("out/results.json").exists());
+    }
+    assert!(!log.lock().unwrap().iter().any(|p| p.contains("/files/")));
+}
+
+#[test]
+fn the_shard_can_come_from_the_environment_and_list_honours_it() {
+    let ids = shard_ids();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let (base, _) = api(&refs, None);
+    let cache = tmp("shard-env");
+    let mut listed = vec![];
+    for i in 1..=2 {
+        let shard = format!("{i}/2");
+        let out = testsrc(&["list"], &base, &[("TESTSRC_SHARD", shard.as_str()), ("TESTSRC_CACHE", cache.to_str().unwrap())]);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        listed.extend(text.lines().filter(|l| !l.contains(" cases in snapshot")).map(|l| l.split_whitespace().next().unwrap().to_string()));
+    }
+    listed.sort();
+    let mut want = ids.clone();
+    want.sort();
+    assert_eq!(listed, want, "the two shards list every case once");
+    // an empty value means no shard
+    let out = testsrc(&["list"], &base, &[("TESTSRC_SHARD", "")]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("{} cases in snapshot", ids.len())));
+}
+
+#[test]
+fn a_shard_with_no_case_still_writes_results_that_merge() {
+    let ids = ["g/a.mp4", "g/b.mp4"];
+    let (base, _) = api(&ids, None);
+    let (dirs, codes) = run_shards(&base, "sparse", 40, "true {file}");
+    assert!(codes.iter().all(|&c| c == 0));
+    let empty = dirs.iter().filter(|d| results(d)["results"].as_array().unwrap().is_empty()).count();
+    assert!(empty >= 38, "{empty}");
+    let files: Vec<PathBuf> = dirs.iter().map(|d| d.join("out").join("results.json")).collect();
+    let out = tmp("m-sparse");
+    let m = merge_cmd(&files, &out);
+    assert_eq!(m.status.code(), Some(0), "{}", String::from_utf8_lossy(&m.stderr));
+    let merged: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("results.json")).unwrap()).unwrap();
+    assert_eq!(id_list(&merged), ids);
+    assert_eq!(merged["counts"]["pass"], 2);
+}
+
+// ---------------------------------------------------------------- fetching ahead and --parallel (#119, #131, #246)
+
+const FOUR: [&str; 4] = ["codec/a.mp4", "codec/b.mp4", "codec/c.mp4", "codec/d.mp4"];
+
+/// A command that lists the case's folder in the cache after half a second, into `seen/<name>`: which files were there
+/// while the case played
+fn listing_command(seen: &Path) -> String {
+    std::fs::create_dir_all(seen).unwrap();
+    format!("sleep 0.5; ls $(dirname {{file}}) > '{}'/$(basename {{file}}) # ", seen.display())
+}
+
+fn media_seen(seen: &Path, name: &str) -> Vec<String> {
+    std::fs::read_to_string(seen.join(name)).unwrap().lines().filter(|l| l.ends_with(".mp4")).map(String::from).collect()
+}
+
+fn ids_of(r: &serde_json::Value) -> Vec<String> {
+    r["results"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn the_next_cases_are_fetched_while_a_case_plays_and_no_further_than_asked() {
+    for (prefetch, want) in [("0", vec!["a.mp4"]), ("1", vec!["a.mp4", "b.mp4"]), ("2", vec!["a.mp4", "b.mp4", "c.mp4"])] {
+        let (base, _) = api(&FOUR, None);
+        let dir = tmp(&format!("ahead-{prefetch}"));
+        let seen = dir.join("seen");
+        let out = run_ahead(&base, &dir, &listing_command(&seen), &["--prefetch", prefetch]);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(media_seen(&seen, "a.mp4"), want, "--prefetch {prefetch}: the files there while a played");
+        assert_eq!(results(&dir)["counts"]["pass"], 4);
+    }
+}
+
+#[test]
+fn a_default_run_fetches_ahead_and_still_holds_long_cases_back_before_downloading() {
+    let ids = ["codec/a.mp4", "duration/long-5m.mp4", "codec/b.mp4", "codec/c.mp4"];
+    let (base, log) = api(&ids, None);
+    let dir = tmp("ahead-held");
+    let out = run_ahead(&base, &dir, "true {file}", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let r = results(&dir);
+    assert_eq!((r["counts"]["pass"].clone(), r["counts"]["held back"].clone()), (3.into(), 1.into()));
+    assert_eq!(r["held_back"], serde_json::json!(["duration/long-5m.mp4"]));
+    assert_eq!(gets_of(&log, "/v1/files/duration/long-5m.mp4"), 0);
+    assert_eq!(ids_of(&r), ids);
+}
+
+#[test]
+fn discard_waits_for_the_case_to_play_while_the_next_files_are_already_there() {
+    let (base, _) = api(&FOUR, None);
+    let dir = tmp("ahead-discard");
+    let seen = dir.join("seen");
+    let out = run_ahead(&base, &dir, &listing_command(&seen), &["--prefetch", "2", "--discard"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(media_seen(&seen, "a.mp4"), ["a.mp4", "b.mp4", "c.mp4"], "a's own file was there when it played");
+    assert_eq!(media_seen(&seen, "b.mp4"), ["b.mp4", "c.mp4", "d.mp4"], "a's was deleted once it had played, not before");
+    for id in FOUR {
+        assert!(!dir.join("cache/2026-11-06").join(id).exists(), "{id} deleted");
+        assert!(dir.join("cache/2026-11-06").join(format!("{id}.facts.json")).exists(), "{id}'s facts kept");
+    }
+}
+
+#[test]
+fn a_second_run_on_the_same_cache_downloads_no_file() {
+    let (base, log) = api(&FOUR, None);
+    let dir = tmp("warm");
+    assert_eq!(run_ahead(&base, &dir, "true {file}", &[]).status.code(), Some(0));
+    let fetched = |l: &Arc<Mutex<Vec<String>>>| l.lock().unwrap().iter().filter(|p| p.contains("/files/") || p.ends_with("/facts")).count();
+    assert_eq!(fetched(&log), 8, "facts and file of each case");
+    assert_eq!(run_ahead(&base, &dir, "true {file}", &["--parallel", "2"]).status.code(), Some(0));
+    assert_eq!(fetched(&log), 8, "the second run fetched nothing");
+    assert_eq!(results(&dir)["counts"]["pass"], 4);
+}
+
+#[test]
+fn parallel_plays_cases_at_once_and_keeps_the_catalog_order() {
+    let ids = ["codec/a.mp4", "codec/b.mp4", "codec/c.mp4"];
+    // each case marks that it started, waits a second, and passes only if all three had started by then; the first
+    // case is the slowest, so it ends last
+    let command = |marks: &Path| {
+        std::fs::create_dir_all(marks).unwrap();
+        format!("touch '{m}'/$(basename {{file}}); case {{file}} in *a.mp4*) sleep 1.5;; *) sleep 1;; esac; test $(ls '{m}' | wc -l) -eq 3 # ",
+                m = marks.display())
+    };
+    for prefetch in ["0", "3"] {
+        let (base, _) = api(&ids, None);
+        let dir = tmp(&format!("parallel-{prefetch}"));
+        let out = run_ahead(&base, &dir, &command(&dir.join("marks")), &["--parallel", "3", "--prefetch", prefetch]);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        let r = results(&dir);
+        assert_eq!(r["counts"]["pass"], 3, "all three played at once");
+        assert_eq!(ids_of(&r), ids, "results in catalog order");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let at = |id: &str| stdout.find(&format!("PASS    {id}")).unwrap_or_else(|| panic!("{id} not in {stdout}"));
+        assert!(at("codec/b.mp4") < at("codec/a.mp4"), "progress is printed as cases finish: {stdout}");
+        assert!(stdout.contains("[  1/3] PASS    codec/a.mp4"), "with its place in the catalog: {stdout}");
+        let junit = std::fs::read_to_string(dir.join("report.xml")).unwrap();
+        assert!(junit.find("codec/a.mp4").unwrap() < junit.find("codec/c.mp4").unwrap(), "JUnit in catalog order");
+    }
+    // the same command one at a time: the first two cases can't see the others started
+    let (base, _) = api(&ids, None);
+    let dir = tmp("parallel-1");
+    run_ahead(&base, &dir, &command(&dir.join("marks")), &[]);
+    assert_eq!(results(&dir)["counts"]["pass"], 1, "only the last one passes");
+}
+
+#[test]
+fn parallel_stops_at_the_apis_refusal_and_keeps_every_result_in_order() {
+    for prefetch in ["0", "3"] {
+        // from the 4th request on, every one gets the quota's 429
+        let (base, _) = api(&FOUR, Some(Fail { at: 4, status: 429, code: "quota", msg: "Daily quota used up.", repeat: true }));
+        let dir = tmp(&format!("parallel-quota-{prefetch}"));
+        let out = run_ahead(&base, &dir, "true {file}", &["--parallel", "2", "--prefetch", prefetch]);
+        assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+        let r = results(&dir);
+        assert_eq!(ids_of(&r), FOUR);
+        assert!(r["stopped"].as_str().unwrap().contains("429"));
+        let left = r["counts"]["skipped"].as_u64().unwrap();
+        assert!(left >= 1 && r["counts"]["pass"].as_u64().unwrap() + left == 4, "{r}");
+        for x in r["results"].as_array().unwrap().iter().filter(|x| x["status"] == "skipped") {
+            assert!(x["checks"][0][2].as_str().unwrap().starts_with("not run: "), "{x}");
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(err.matches("Stopping here").count(), 1, "said once: {err}");
+    }
+}
+
+#[test]
+fn parallel_and_prefetch_are_checked() {
+    for bad in [["--parallel", "0"], ["--parallel", "x"], ["--prefetch", "33"], ["--parallel", "65"]] {
+        let out = testsrc(&["run", "--player", "cmd", "--command", "true {file}", bad[0], bad[1]], "http://127.0.0.1:9/v1", &[]);
+        assert_eq!(out.status.code(), Some(2), "{bad:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(bad[0]), "{bad:?}");
+    }
+}
+
+#[test]
+fn the_environment_sets_parallel() {
+    let (base, _) = api(&["codec/a.mp4", "codec/b.mp4"], None);
+    let dir = tmp("parallel-env");
+    let marks = dir.join("marks");
+    std::fs::create_dir_all(&marks).unwrap();
+    let cmd = format!("touch '{m}'/$(basename {{file}}); sleep 1; test $(ls '{m}' | wc -l) -eq 2 # ", m = marks.display());
+    let out = Command::new(env!("CARGO_BIN_EXE_testsrc"))
+        .args(["run", "--player", "cmd", "--command", &cmd, "--out"]).arg(dir.join("out"))
+        .env("TESTSRC_API", &base).env("TESTSRC_TOKEN", TOKEN).env("TESTSRC_CACHE", dir.join("cache"))
+        .env("TESTSRC_PARALLEL", "2").env_remove("TESTSRC_SNAPSHOT").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(results(&dir)["counts"]["pass"], 2);
+}
+
+// ---------------------------------------------------------------- review fixes on #250
+
+const SHARED: [&str; 4] = ["hls/shared-a.m3u8", "hls/shared-b.m3u8", "hls/shared-c.m3u8", "hls/shared-d.m3u8"];
+
+#[test]
+fn discard_keeps_a_file_until_no_case_needs_it() {
+    // every case lists seg.ts: with --discard it is there for each case, and gone when the last one is done
+    for (prefetch, parallel) in [("0", "1"), ("3", "1"), ("3", "2"), ("3", "4")] {
+        let (base, _) = api(&SHARED, None);
+        let dir = tmp(&format!("shared-{prefetch}-{parallel}"));
+        let out = run_ahead(&base, &dir, "sleep 0.3; test -s $(dirname {file})/seg.ts && test -s {file}", &["--discard", "--prefetch", prefetch, "--parallel", parallel]);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(results(&dir)["counts"]["pass"], 4, "--prefetch {prefetch} --parallel {parallel}: the shared file was there for every case");
+        let hls = dir.join("cache/2026-11-06/hls");
+        assert!(!hls.join("seg.ts").exists(), "deleted with the last case that needed it");
+        for id in SHARED {
+            assert!(!dir.join("cache/2026-11-06").join(id).exists(), "{id} deleted");
+        }
+    }
+}
+
+#[test]
+fn a_refusal_in_a_fetch_thread_stops_the_rest_and_nothing_after_it_plays() {
+    for (prefetch, parallel) in [("3", "1"), ("3", "2"), ("0", "2")] {
+        // from the 4th request on, every one gets the quota's 429
+        let (base, log) = api(&FOUR, Some(Fail { at: 4, status: 429, code: "quota", msg: "Daily quota used up.", repeat: true }));
+        let dir = tmp(&format!("refused-{prefetch}-{parallel}"));
+        let out = run_ahead(&base, &dir, "true {file}", &["--prefetch", prefetch, "--parallel", parallel]);
+        assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+        let r = results(&dir);
+        assert_eq!(ids_of(&r), FOUR);
+        let statuses: Vec<&str> = r["results"].as_array().unwrap().iter().map(|x| x["status"].as_str().unwrap()).collect();
+        let first_skipped = statuses.iter().position(|s| *s == "skipped").expect("a case was not run");
+        assert!(statuses[first_skipped..].iter().all(|s| *s == "skipped"), "nothing plays after the refused case: {statuses:?}");
+        assert_eq!(r["counts"]["pass"].as_u64().unwrap() + r["counts"]["skipped"].as_u64().unwrap(), 4);
+        assert!(r["stopped"].as_str().unwrap().contains("429"));
+        for x in r["results"].as_array().unwrap().iter().filter(|x| x["status"] == "skipped") {
+            assert!(x["checks"][0][2].as_str().unwrap().starts_with("not run: 429 from "), "{x}");
+        }
+        // the others stopped asking: no more requests than the threads that were already waiting for an answer
+        assert!(log.lock().unwrap().len() <= 3 + 4 + 4, "{} requests", log.lock().unwrap().len());
+    }
+}
+
+#[test]
+fn the_time_limit_under_parallel_stops_cases_that_play_and_those_waiting() {
+    for prefetch in ["0", "3"] {
+        let (base, _) = api(&FOUR, None);
+        let dir = tmp(&format!("limit-parallel-{prefetch}"));
+        // 1.8 s: a and b play for 1 s, c and d are cut while they play
+        let out = run_ahead(&base, &dir, "sleep 1 # {file}", &["--parallel", "2", "--prefetch", prefetch, "--time-limit", "0.03"]);
+        assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+        let r = results(&dir);
+        assert_eq!(ids_of(&r), FOUR);
+        assert_eq!((r["counts"]["pass"].clone(), r["counts"]["skipped"].clone(), r["counts"]["hang"].clone()), (2.into(), 2.into(), 0.into()), "prefetch {prefetch}");
+        assert_eq!(r["stopped"], "the time limit of 0.03 minutes was reached");
+        assert!(String::from_utf8_lossy(&out.stderr).matches("Stopping here").count() == 1);
+    }
+}
+
+#[test]
+fn retries_under_parallel() {
+    let ids = ["codec/a.mp4", "codec/b.mp4", "codec/c.mp4"];
+    let (base, _) = api(&ids, None);
+    let dir = tmp("retries-parallel");
+    let marks = dir.join("marks");
+    std::fs::create_dir_all(&marks).unwrap();
+    // every case fails the first time it is played and passes the second
+    let cmd = format!("m='{}'/$(basename {{file}}); if test -e $m; then exit 0; else touch $m; exit 3; fi # ", marks.display());
+    let out = run_ahead(&base, &dir, &cmd, &["--parallel", "3", "--retries", "1"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let r = results(&dir);
+    assert_eq!(r["counts"]["pass"], 3);
+    assert_eq!(ids_of(&r), ids);
+    for x in r["results"].as_array().unwrap() {
+        assert!(x["checks"].as_array().unwrap().iter().any(|c| c[1] == "retry"), "{x}");
+    }
+}
+
+#[test]
+fn a_cached_fact_sheet_that_doesnt_parse_is_fetched_again_not_read_as_empty() {
+    let ids = ["codec/a.mp4", "duration/long-5m.mp4"];
+    let (base, log) = api(&ids, None);
+    let dir = tmp("badfacts");
+    for id in ids {
+        let f = dir.join("cache/2026-11-06").join(format!("{id}.facts.json"));
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, "").unwrap(); // a sheet cut off to nothing
+    }
+    let out = run_ahead(&base, &dir, "true {file}", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let r = results(&dir);
+    assert_eq!(r["held_back"], serde_json::json!(["duration/long-5m.mp4"]), "the long case is still held back");
+    assert_eq!(gets_of(&log, "/v1/files/duration/long-5m.mp4"), 0);
+}
+
+#[test]
+fn two_runs_on_one_cache_at_once_both_succeed() {
+    let (base, _) = api(&FOUR, None);
+    let dir = tmp("shared-cache");
+    let spawn = |tag: &str| {
+        Command::new(env!("CARGO_BIN_EXE_testsrc"))
+            .args(["fetch"]).args(FOUR)
+            .env("TESTSRC_API", &base).env("TESTSRC_TOKEN", TOKEN).env("TESTSRC_CACHE", dir.join("cache")).env_remove("TESTSRC_SNAPSHOT")
+            .env("TAG", tag).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+    };
+    let (a, b) = (spawn("a"), spawn("b"));
+    for c in [a, b] {
+        let out = c.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    assert_eq!(part_files(&dir), Vec::<String>::new());
+    for id in FOUR {
+        let body = std::fs::read(dir.join("cache/2026-11-06").join(id)).unwrap();
+        assert_eq!(body, format!("media of {id}").into_bytes());
+    }
+}
+
+#[test]
+fn fast_with_parallel_gives_the_statuses_fast_gives_alone() {
+    // b fails, the others pass; the cmd player is never taken off the clock, so nothing is unsynced, but the flag
+    // reaches the run, its results.json and its summary
+    let command = "case {file} in *b.mp4*) false;; *) true;; esac # ";
+    let statuses = |r: &serde_json::Value| r["results"].as_array().unwrap().iter()
+        .map(|c| (c["id"].as_str().unwrap().to_string(), c["status"].as_str().unwrap().to_string())).collect::<Vec<_>>();
+    let mut seen = vec![];
+    for (name, extra) in [("fast-1", vec!["--fast"]), ("fast-2", vec!["--fast", "--parallel", "2"]),
+                          ("fast-3", vec!["--fast", "--parallel", "3", "--prefetch", "2", "--retries", "1"])] {
+        let (base, _) = api(&CASES, None);
+        let dir = tmp(name);
+        let out = run_ahead(&base, &dir, command, &extra);
+        assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+        let r = results(&dir);
+        assert_eq!(r["fast"], true);
+        assert_eq!(r["unsynced"], 0);
+        assert!(std::fs::read_to_string(dir.join("summary.md")).unwrap().contains("Fast mode:"));
+        seen.push(statuses(&r));
+    }
+    assert_eq!(seen[0], vec![("codec/a.mp4".into(), "pass".into()), ("codec/b.mp4".into(), "fail".into()), ("codec/c.mp4".into(), "pass".into())]);
+    assert_eq!(seen[0], seen[1], "--parallel changes no status");
+    assert_eq!(seen[0], seen[2], "nor do retries and prefetch");
+    // off by default
+    let (base, _) = api(&CASES, None);
+    let dir = tmp("fast-off");
+    run_ahead(&base, &dir, command, &["--parallel", "2"]);
+    assert_eq!(results(&dir)["fast"], false);
+}
+
+// --evidence: a folder for each case that doesn't pass, and none for one that does
+const FAILS_B: &str = "echo decode failed >&2; echo token tsk_ABCDEFGHIJKLMNOPQRSTUV >&2; test \"$(basename {file})\" != b.mp4";
+
+#[test]
+fn evidence_is_written_for_a_failing_case_only_and_never_holds_the_token() {
+    let (base, _) = api(&CASES, None);
+    let dir = tmp("evidence");
+    let out = run(&base, &dir, FAILS_B, &["--evidence"]);
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    let bundle = dir.join("out/evidence/codec/b.mp4");
+    for f in ["README.md", "facts.json", "events.ndjson", "player.log"] {
+        assert!(bundle.join(f).is_file(), "{f}");
+    }
+    assert!(!dir.join("out/evidence/codec/a.mp4").exists() && !dir.join("out/evidence/codec/c.mp4").exists(), "the cases that passed have none");
+    assert!(!bundle.join("frames").exists(), "no player, no pictures");
+    let md = std::fs::read_to_string(bundle.join("README.md")).unwrap();
+    assert!(md.contains("# codec/b.mp4") && md.contains("decode failed") && md.contains("Snapshot: 2026-11-06"), "{md}");
+    assert!(md.contains("cache/2026-11-06/codec/b.mp4") && md.contains("sha256: `"), "{md}");
+    // the facts as cached
+    let facts: serde_json::Value = serde_json::from_slice(&std::fs::read(bundle.join("facts.json")).unwrap()).unwrap();
+    assert_eq!(facts["id"], "codec/b.mp4");
+    // nothing in the bundle has the token, the one the run used or one in the player's output
+    for f in ["README.md", "facts.json", "events.ndjson", "player.log"] {
+        let t = std::fs::read_to_string(bundle.join(f)).unwrap();
+        assert!(!t.contains(TOKEN) && !t.contains("tsk_ABCDEFGHIJKLMNOPQRSTUV"), "{f}: {t}");
+    }
+    assert!(std::fs::read_to_string(bundle.join("player.log")).unwrap().contains("<token removed>"));
+    // the results say the same as without evidence
+    assert_eq!(results(&dir)["counts"]["fail"], 1);
+    assert_eq!(results(&dir)["counts"]["pass"], 2);
+    assert!(!dir.join("out/events/codec/b.mp4.ndjson.shots").exists(), "the player process's leftovers are gone");
+}
+
+#[test]
+fn without_evidence_nothing_is_written_and_the_environment_variable_turns_it_on() {
+    let (base, _) = api(&CASES, None);
+    let dir = tmp("noevidence");
+    run(&base, &dir, FAILS_B, &[]);
+    assert!(!dir.join("out/evidence").exists());
+    let dir = tmp("evidence-env");
+    let o = run_env(&base, &dir, FAILS_B, &["--prefetch", "0"], &[], &[("TESTSRC_EVIDENCE", "1")]);
+    assert!(dir.join("out/evidence/codec/b.mp4/README.md").is_file(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn a_case_that_passes_on_a_retry_leaves_no_bundle() {
+    let (base, _) = api(&["codec/a.mp4"], None);
+    let dir = tmp("evidence-retry");
+    let mark = dir.join("mark");
+    let cmd = format!("if test -f '{0}'; then exit 0; else touch '{0}'; echo first try failed >&2; exit 3; fi", mark.display());
+    let out = run(&base, &dir, &cmd, &["--evidence", "--retries", "1"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(results(&dir)["counts"]["pass"], 1);
+    assert!(!dir.join("out/evidence/codec/a.mp4").exists());
+}
+
+#[test]
+fn a_failing_case_that_keeps_failing_on_retries_has_one_bundle_of_the_last_run() {
+    let (base, _) = api(&["codec/b.mp4"], None);
+    let dir = tmp("evidence-retries");
+    let out = run(&base, &dir, "echo again >&2; exit 4", &["--evidence", "--retries", "2"]);
+    assert_eq!(out.status.code(), Some(1));
+    let md = std::fs::read_to_string(dir.join("out/evidence/codec/b.mp4/README.md")).unwrap();
+    assert!(md.contains("exit code 4"), "{md}");
+}
+
+#[test]
+fn the_time_limit_doesnt_wait_for_a_download_in_progress_and_leaves_no_file_under_discard() {
+    // b's file takes ~10 s to arrive: the run ends at its time limit (1.8 s) while the fetch thread is mid-download
+    let ids = ["codec/a.mp4", "codec/slow-b.mp4", "codec/c.mp4"];
+    for parallel in ["1", "2"] {
+        let (base, _) = api(&ids, None);
+        let dir = tmp(&format!("limit-slow-{parallel}"));
+        let t = std::time::Instant::now();
+        let out = run_ahead(&base, &dir, "true {file}", &["--discard", "--parallel", parallel, "--time-limit", "0.03"]);
+        assert!(t.elapsed() < std::time::Duration::from_secs(6), "parallel {parallel}: ended after {:?}", t.elapsed());
+        assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+        let r = results(&dir);
+        assert_eq!(ids_of(&r), ids);
+        assert_eq!(r["results"][0]["status"], "pass");
+        assert_eq!(r["results"][1]["status"], "skipped", "b was never downloaded: not run");
+        assert_eq!(r["stopped"], "the time limit of 0.03 minutes was reached");
+        let cache = dir.join("cache/2026-11-06");
+        for id in ids {
+            assert!(!cache.join(id).exists(), "{id}: nothing is left of it");
+        }
+        assert_eq!(part_files(&dir), Vec::<String>::new(), "no partial file");
+    }
+}
+
+#[test]
+fn a_short_file_that_starts_late_is_not_held_back_though_its_last_timestamp_is_an_hour_out() {
+    let ids = ["codec/a.mp4", "edge/late-first-frame.mp4", "duration/long-5m.mp4"];
+    let (base, _) = api(&ids, None);
+    let dir = tmp("late");
+    let out = run(&base, &dir, "true {file}", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let r = results(&dir);
+    assert_eq!(r["held_back"], serde_json::json!(["duration/long-5m.mp4"]), "only the long one");
+    assert_eq!(r["counts"]["pass"], 2);
 }
