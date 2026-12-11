@@ -17,8 +17,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use super::Backlog;
 use serde_json::{json, Value};
 use testsrc_core::{find_beeps, pyfmt, Reader, RgbFrame};
+
+use crate::evidence::{Layout, Shot, Shots};
 
 const RATE: u32 = 44100;
 const EVENT_SHUTDOWN: c_int = 1;
@@ -256,7 +259,7 @@ impl Sound {
             rec: Box::new(Recorder { jack: std::ptr::null(), client, ports: [std::ptr::null_mut(); 2], cycles: Mutex::new(vec![]) }),
         };
         if client.is_null() {
-            return Err("jackd didn't start".into());
+            return Err("jackd didn't start (each mpv playing at once needs about 40 MB of /dev/shm, and Docker's default is 64 MB: start the container with --shm-size of 40 MB times --parallel)".into());
         }
         sound.rec.jack = &*sound.jack;
         let ty = CString::new("32 bit float mono audio").unwrap();
@@ -312,7 +315,17 @@ impl Drop for Sound {
 pub struct Options {
     pub timeout: f64,
     pub width: u32,
+    /// Not in real time (`--fast`): no clock for video, no audio device (so no jackd), nothing dropped for lateness
+    pub unsynced: bool,
+    /// `--evidence`: where the player process leaves the few pictures that might show the problem
+    pub shots: Option<std::path::PathBuf>,
+    /// `--evidence`: a file for mpv's own log (its `log-file` option)
+    pub log: Option<String>,
 }
+
+/// The options that take mpv off the clock: it shows each frame as soon as it is decoded, and its null audio
+/// output consumes without waiting. mpv drops frames late for display unless told not to.
+const UNSYNCED: [(&str, &str); 3] = [("untimed", "yes"), ("ao-null-untimed", "yes"), ("framedrop", "no")];
 
 #[derive(Clone, Copy)]
 struct Ptr(P);
@@ -329,6 +342,19 @@ unsafe extern "C" fn on_update(arg: P) {
     let w = &*(arg as *const Wake);
     *w.flag.lock().unwrap() = true;
     w.cv.notify_one();
+}
+
+/// What the render thread does after asking mpv whether a frame is ready: draw it, or not, and whether a frame it
+/// couldn't draw yet (the size is unknown) is still waiting. Off the clock the first frame can be ready before the
+/// video has configured: it is remembered and drawn once the size is set, else frame 0 is never shown.
+fn draw_decision(updated: bool, pending: bool, unsynced: bool, have_size: bool) -> (bool, bool) {
+    if !updated && !(pending && unsynced) {
+        return (false, pending);
+    }
+    if !have_size {
+        return (false, true);
+    }
+    (true, false)
 }
 
 /// Whether mpv flips this file vertically (a mirrored display matrix is read as a 180-degree turn plus a vertical
@@ -376,11 +402,14 @@ pub fn play(path: &str, o: &Options) -> Vec<Value> {
     };
     let mut logs: Vec<(String, String)> = vec![];
     let server = format!("testsrc-{}", std::process::id());
-    let sound = match Sound::start(&server) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            logs.push(("info".into(), format!("audio not recorded: {e}")));
-            None
+    // unsynced: no jackd, the audio goes to mpv's null output (an unsynced case isn't judged on its beeps)
+    let sound = if o.unsynced { None } else {
+        match Sound::start(&server) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                logs.push(("info".into(), format!("audio not recorded: {e}")));
+                None
+            }
         }
     };
     let t0 = Instant::now();
@@ -406,6 +435,13 @@ pub fn play(path: &str, o: &Options) -> Vec<Value> {
         if sound.is_some() {
             std::env::set_var("JACK_DEFAULT_SERVER", &server);
         }
+        let mut opts = opts;
+        if let Some(l) = &o.log {
+            opts.push(("log-file", l.clone()));
+        }
+        let opts: Vec<(&str, String)> = if o.unsynced {
+            opts.into_iter().chain(UNSYNCED.iter().map(|(k, v)| (*k, v.to_string()))).collect()
+        } else { opts };
         for (k, v) in &opts {
             let (k, v) = (CString::new(*k).unwrap(), CString::new(v.as_str()).unwrap());
             (mpv.set_option)(h, k.as_ptr(), v.as_ptr());
@@ -430,10 +466,14 @@ pub fn play(path: &str, o: &Options) -> Vec<Value> {
         let stop = Arc::new(AtomicBool::new(false));
         let drawn = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<(f64, usize, usize, Vec<u8>)>();
+        let backlog = Backlog::default();
+        let backlog_r = backlog.clone();
+        let mut shots = o.shots.clone().map(Shots::new);
         let reader = std::thread::spawn(move || {
             let (mut reader, mut out, mut last, mut held) = (Reader::new(), vec![], None, 0usize);
             for (n, (t, w, h, raw)) in rx.into_iter().enumerate() {
                 let r = reader.read(&RgbFrame::with_layout(&raw, w, h, 4, w * 4, "rgbx"), n % 25 == 0);
+                backlog_r.done();
                 // mpv draws a frame again when it pauses on it (the last one, kept on screen): a held frame, not a
                 // repeat, as with libvlc. Each frame is reported once, when it first appeared.
                 if r.code.is_some() && r.code == last {
@@ -443,12 +483,19 @@ pub fn play(path: &str, o: &Options) -> Vec<Value> {
                 last = r.code;
                 let mut e = json!({"t": "frame", "pts": pyfmt::round_to(t, 6)});
                 e.as_object_mut().unwrap().extend(r.to_json().as_object().unwrap().clone());
+                if let Some(s) = shots.as_mut() {
+                    s.see(out.len(), r.code, Shot { raw, w, h, layout: Layout::Rgb { bpp: 4, stride: w * 4, order: "rgbx" } });
+                }
                 out.push(e);
+            }
+            if let Some(s) = shots {
+                s.finish();
             }
             (out, held)
         });
         let (mp, cx) = (Ptr(&mpv as *const Mpv as P), Ptr(ctx));
         let (wake_r, target_r, stop_r, drawn_r) = (wake.clone(), target.clone(), stop.clone(), drawn.clone());
+        let unsynced = o.unsynced;
         let snd = Ptr(sound.as_ref().map(|s| s as *const Sound as P).unwrap_or(std::ptr::null_mut()));
         let render = std::thread::spawn(move || {
             let (mp, cx, snd) = (mp, cx, snd);
@@ -456,32 +503,44 @@ pub fn play(path: &str, o: &Options) -> Vec<Value> {
             let now = || if snd.0.is_null() { t0.elapsed().as_secs_f64() } else { (*(snd.0 as *const Sound)).now() };
             let mut buf: Vec<u8> = vec![];
             let fmt = CString::new("rgb0").unwrap();
+            // Off the clock the first frame can be ready before the video has configured and the size is known:
+            // remember it, and draw it once the size is set (else frame 0 is never shown)
+            let mut pending = false;
             while !stop_r.load(Ordering::Relaxed) {
                 {
                     let g = wake_r.flag.lock().unwrap();
                     let (mut g, _) = wake_r.cv.wait_timeout_while(g, Duration::from_millis(50), |f| !*f).unwrap();
                     *g = false;
                 }
-                if (mpv.render_update)(cx.0) & UPDATE_FRAME == 0 {
-                    continue;
-                }
-                let Some((w, h)) = *target_r.lock().unwrap() else { continue };
-                buf.resize(w * h * 4, 0);
-                let mut sz = [w as c_int, h as c_int];
-                let mut stride = w * 4;
-                let params = [
-                    Param { kind: RENDER_SW_SIZE, data: sz.as_mut_ptr() as P },
-                    Param { kind: RENDER_SW_FORMAT, data: fmt.as_ptr() as P },
-                    Param { kind: RENDER_SW_STRIDE, data: &mut stride as *mut usize as P },
-                    Param { kind: RENDER_SW_POINTER, data: buf.as_mut_ptr() as P },
-                    Param { kind: 0, data: std::ptr::null_mut() },
-                ];
-                // blocks until the frame's display time
-                if (mpv.render)(cx.0, params.as_ptr()) >= 0 {
-                    let t = now();
-                    (mpv.report_swap)(cx.0);
-                    let _ = tx.send((t, w, h, buf.clone()));
-                    drawn_r.store(true, Ordering::Relaxed);
+                // in real time one frame a wake; off the clock every frame mpv has ready, so none is overwritten
+                // by the next while this thread is not looking
+                loop {
+                    let updated = (mpv.render_update)(cx.0) & UPDATE_FRAME != 0;
+                    let size = *target_r.lock().unwrap();
+                    let (draw, still_pending) = draw_decision(updated, pending, unsynced, size.is_some());
+                    pending = still_pending;
+                    let (true, Some((w, h))) = (draw, size) else { break };
+                    buf.resize(w * h * 4, 0);
+                    let mut sz = [w as c_int, h as c_int];
+                    let mut stride = w * 4;
+                    let params = [
+                        Param { kind: RENDER_SW_SIZE, data: sz.as_mut_ptr() as P },
+                        Param { kind: RENDER_SW_FORMAT, data: fmt.as_ptr() as P },
+                        Param { kind: RENDER_SW_STRIDE, data: &mut stride as *mut usize as P },
+                        Param { kind: RENDER_SW_POINTER, data: buf.as_mut_ptr() as P },
+                        Param { kind: 0, data: std::ptr::null_mut() },
+                    ];
+                    // in real time this blocks until the frame's display time
+                    if (mpv.render)(cx.0, params.as_ptr()) >= 0 {
+                        let t = now();
+                        (mpv.report_swap)(cx.0);
+                        backlog.push(unsynced);
+                        let _ = tx.send((t, w, h, buf.clone()));
+                        drawn_r.store(true, Ordering::Relaxed);
+                    }
+                    if !unsynced || stop_r.load(Ordering::Relaxed) {
+                        break;
+                    }
                 }
             }
         });
@@ -579,7 +638,8 @@ pub fn play(path: &str, o: &Options) -> Vec<Value> {
     let wall = t0.elapsed().as_secs_f64();
     let cap = format!("render API (software), RGB{}{}{}", size.map(|(w, h)| format!(" {w}x{h}")).unwrap_or_default(),
                       rotation.map(|r| format!(", rotation {r}")).unwrap_or_default(),
-                      if sound.is_some() { ", audio through JACK (dummy driver)" } else { ", audio not recorded" });
+                      if sound.is_some() { ", audio through JACK (dummy driver)" }
+                      else if o.unsynced { ", not in real time, audio not recorded" } else { ", audio not recorded" });
     let mut events = vec![json!({"t": "meta", "player": ver, "capture": cap, "duration": duration, "sar": "1:1",
                                  "held_redisplays": held})];
     events.extend(frames);
@@ -606,4 +666,23 @@ pub fn play(path: &str, o: &Options) -> Vec<Value> {
     events.push(json!({"t": "exit", "code": code, "wall": pyfmt::round_to(wall, 2)}));
     drop(sound);
     events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::draw_decision;
+
+    #[test]
+    fn a_frame_ready_before_the_size_is_known_waits_for_it() {
+        // nothing ready: nothing to draw
+        assert_eq!(draw_decision(false, false, true, true), (false, false));
+        // ready, size known: draw, nothing left over
+        assert_eq!(draw_decision(true, false, true, true), (true, false));
+        // ready, size not known yet: remembered
+        assert_eq!(draw_decision(true, false, true, false), (false, true));
+        // later no new frame is flagged but the size is set: the remembered frame is drawn off the clock
+        assert_eq!(draw_decision(false, true, true, true), (true, false));
+        // in real time the frame is not remembered as owed (one frame a wake, as before the unsynced mode)
+        assert_eq!(draw_decision(false, true, false, true), (false, true));
+    }
 }

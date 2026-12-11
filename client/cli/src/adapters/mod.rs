@@ -6,7 +6,39 @@ pub mod gstreamer;
 pub mod libvlc;
 pub mod mpv;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
 use serde_json::{json, Value};
+
+/// How many pictures an unsynced adapter may have waiting for its reader. Off the clock a player decodes far
+/// faster than the reader reads (a 4K picture is 12 MB), and a long file would queue gigabytes: the producer waits
+/// for the reader instead. In real time the reader keeps up, and the producer never waits (the clock is not held).
+#[derive(Clone, Default)]
+pub struct Backlog(Arc<AtomicUsize>);
+
+impl Backlog {
+    pub const LIMIT: usize = 16;
+
+    /// A picture is on its way to the reader. With `bounded`, first wait until fewer than LIMIT are waiting.
+    pub fn push(&self, bounded: bool) {
+        while bounded && self.0.load(Ordering::Acquire) >= Self::LIMIT {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The reader has dealt with one.
+    pub fn done(&self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub fn waiting(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+}
 
 /// What to do when an engine isn't on the machine: the install line for Debian and Ubuntu (GitHub's Linux runners),
 /// or where the runner looks on Windows, and the variable that points at your own build.
@@ -42,7 +74,7 @@ pub fn not_installed(player: &str, engine: &str, err: &str) -> Vec<Value> {
 /// without a PulseAudio server (CI machines) that one fails. And libvlc 3.0.20 sets the video output up for a
 /// hardware decoder's pictures (VA-API, VDPAU), can't convert them for the callbacks and falls back to software
 /// decoding, even with --avcodec-hw=none: about 40 lines a file on Ubuntu, where libavcodec offers those formats.
-const LIBVLC_NOISE: [&str; 6] = [
+pub(crate) const LIBVLC_NOISE: [&str; 6] = [
     "vlcpulse error: PulseAudio server connection failure",
     "main error: Failed to create video converter",
     "chain error: Too high level of recursion",
@@ -73,6 +105,31 @@ mod tests {
 
     fn log(msg: &str) -> Value {
         json!({"t": "log", "level": "error", "msg": msg})
+    }
+
+    #[test]
+    fn a_bounded_backlog_holds_the_producer_until_the_reader_catches_up() {
+        let b = Backlog::default();
+        for _ in 0..Backlog::LIMIT {
+            b.push(true);
+        }
+        assert_eq!(b.waiting(), Backlog::LIMIT);
+        let (reader, got) = (b.clone(), std::sync::mpsc::channel::<()>());
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            reader.done();
+            got.0.send(()).unwrap();
+        });
+        let t = std::time::Instant::now();
+        b.push(true); // waits for the reader's `done`
+        assert!(t.elapsed() >= Duration::from_millis(40));
+        h.join().unwrap();
+        // unbounded (real time): never waits
+        let t = std::time::Instant::now();
+        for _ in 0..100 {
+            b.push(false);
+        }
+        assert!(t.elapsed() < Duration::from_millis(40));
     }
 
     #[test]

@@ -17,8 +17,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
+use super::Backlog;
 use serde_json::{json, Value};
 use testsrc_core::{find_beeps, pyfmt, Matrix, Range, Reader, YuvFrame};
+
+use crate::evidence::{Layout, Shot, Shots};
 
 const RATE: u32 = 44100;
 const FORMAT_TIME: c_int = 3;
@@ -168,6 +171,17 @@ pub struct Options {
     pub hint: Option<(u32, u32)>,
     pub matrix: Matrix,
     pub range: Range,
+    /// Not in real time: the sinks don't wait for the clock and drop nothing for being late (`--fast`)
+    pub unsynced: bool,
+    /// `--evidence`: where the player process leaves the few pictures that might show the problem
+    pub shots: Option<std::path::PathBuf>,
+}
+
+/// The appsink properties for a video sink: paced by the pipeline clock, or as fast as the decoder goes.
+fn video_sink_props(unsynced: bool) -> &'static str {
+    // unsynced: the sink holds at most 4 buffers and (drop=false) the decoder waits for the reader, so a long
+    // file decoded at full speed doesn't pile up in memory
+    if unsynced { "sync=false qos=false max-buffers=4 drop=false" } else { "sync=true qos=true max-lateness=20000000" }
 }
 
 struct Mapped<'a> {
@@ -259,9 +273,9 @@ pub fn play(path: &str, o: &Options) -> Vec<Value> {
         _ => format!(",width={}", o.width),
     };
     let vdesc = format!("videoconvertscale ! video/x-raw,format=I420{size} ! videoflip video-direction=auto ! \
-                         appsink name=v sync=true qos=true max-lateness=20000000");
+                         appsink name=v {}", video_sink_props(o.unsynced));
     let adesc = format!("audioconvert ! audioresample ! audio/x-raw,format=S16LE,layout=interleaved,channels=1,rate={RATE} ! \
-                         appsink name=a sync=true");
+                         appsink name=a sync={}", !o.unsynced);
     let abs = std::fs::canonicalize(path).map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_string()).unwrap_or(path.into());
     let cpath = CString::new(abs).unwrap();
 
@@ -294,12 +308,16 @@ pub fn play(path: &str, o: &Options) -> Vec<Value> {
         // video: read frame codes on a worker, as libvlc's adapter does
         let (tx, rx) = mpsc::channel::<(f64, usize, usize, Vec<u8>, Option<Matrix>, Option<Range>)>();
         let (matrix, range) = (o.matrix, o.range);
+        let backlog = Backlog::default();
+        let (backlog_r, unsynced) = (backlog.clone(), o.unsynced);
+        let mut shots = o.shots.clone().map(Shots::new);
         let reader = std::thread::spawn(move || {
             let (mut reader, mut out, mut last, mut held) = (Reader::new(), vec![], None, 0usize);
             for (n, (t, w, h, raw, cm, cr)) in rx.into_iter().enumerate() {
                 // read the picture as GStreamer describes it (what its display would convert with), the fact
                 // sheet's matrix and range where it doesn't say
                 let r = reader.read(&YuvFrame::new(&raw, w, h, cm.unwrap_or(matrix), cr.unwrap_or(range)), n % 25 == 0);
+                backlog_r.done();
                 // the same picture again right away (a field of an interlaced frame, shown on its own by the
                 // deinterlacer): a held frame, not a repeat, as with libvlc and mpv
                 if r.code.is_some() && r.code == last {
@@ -309,7 +327,13 @@ pub fn play(path: &str, o: &Options) -> Vec<Value> {
                 last = r.code;
                 let mut e = json!({"t": "frame", "pts": pyfmt::round_to(t, 6)});
                 e.as_object_mut().unwrap().extend(r.to_json().as_object().unwrap().clone());
+                if let Some(s) = shots.as_mut() {
+                    s.see(out.len(), r.code, Shot { raw, w, h, layout: Layout::Yuv { matrix: cm.unwrap_or(matrix), range: cr.unwrap_or(range) } });
+                }
                 out.push(e);
+            }
+            if let Some(s) = shots {
+                s.finish();
             }
             (out, held)
         });
@@ -345,6 +369,7 @@ pub fn play(path: &str, o: &Options) -> Vec<Value> {
                 let (cm, cr) = if cs.is_null() { (None, None) } else { colorimetry(&CStr::from_ptr(cs).to_string_lossy()) };
                 if let Some(m) = Mapped::new(lib, (lib.sample_buffer)(sample)) {
                     if let Some(raw) = pack_i420(m.bytes(), w as usize, h as usize) {
+                        backlog.push(unsynced);
                         let _ = tx.send((t, w as usize, h as usize, raw, cm, cr));
                     }
                 }
@@ -452,4 +477,13 @@ pub fn play(path: &str, o: &Options) -> Vec<Value> {
     let code: Value = if timed_out { "timeout".into() } else { code };
     events.push(json!({"t": "exit", "code": code, "wall": pyfmt::round_to(wall, 2)}));
     events
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unsynced_sinks_neither_wait_nor_drop() {
+        assert_eq!(super::video_sink_props(true), "sync=false qos=false max-buffers=4 drop=false");
+        assert!(super::video_sink_props(false).contains("sync=true"));
+    }
 }
