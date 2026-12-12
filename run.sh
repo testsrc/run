@@ -265,7 +265,11 @@ tidy_media() {
   shift
   [ -d "$dir" ] || return 0
   find "$dir" -name '*.part' -mmin +1440 -delete 2>/dev/null || true
-  for d in $(cd "$dir" && ls -1 | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' | grep -vxF "$snap" | sort); do
+  # the snapshot folders (YYYY-MM-DD), oldest first (a glob sorts them), all but the newest other one removed
+  for d in "$dir"/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]; do
+    [ -d "$d" ] || continue
+    d=${d##*/}
+    [ "$d" != "$snap" ] || continue
     [ -z "$prev" ] || rm -rf "${dir:?}/$prev"
     prev=$d
   done
