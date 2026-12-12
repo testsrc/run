@@ -215,8 +215,9 @@ fn version(ffmpeg: &str) -> (String, std::io::Result<()>) {
 }
 
 /// The size `scale={width}:-2,scale=iw*sar:ih` gives the first video stream, worked out from what ffprobe said
-/// about it: only for a picture with square pixels and no side data (a rotation, a display matrix), where the
-/// answer is the width asked for and the height scaled to it, made even. None when it can't be sure.
+/// about it: only for a picture with square pixels and no side data (a rotation, a display matrix) whose height
+/// scaled to `width` is a whole even number, so the pixels stay square and the second scale changes nothing. None
+/// when it can't be sure: a rounded height is made up for by the pixel aspect, and the width is no longer `width`.
 fn size_from_probe(probe: &Value, width: u32) -> Option<(usize, usize)> {
     // exactly one video stream, and not cover art: with several, which one ffmpeg maps and sizes is its business
     let mut videos = probe["streams"].as_array()?.iter().filter(|s| s["codec_type"] == "video");
@@ -231,8 +232,8 @@ fn size_from_probe(probe: &Value, width: u32) -> Option<(usize, usize)> {
         return None;
     }
     let (iw, ih) = (v["width"].as_u64().filter(|&w| w > 0)?, v["height"].as_u64().filter(|&h| h > 0)?);
-    let h = ((ih as f64 * width as f64 / iw as f64 / 2.0).round() as usize * 2).max(2);
-    Some((width as usize, h))
+    let scaled = ih.checked_mul(u64::from(width))?;
+    (scaled % iw == 0 && (scaled / iw) % 2 == 0).then(|| (width as usize, (scaled / iw) as usize))
 }
 
 fn s16(raw: &[u8]) -> Vec<i16> {
@@ -405,8 +406,8 @@ esac"#);
         let probe = |v: Value| json!({"streams": [{"codec_type": "audio"}, v]});
         let plain = json!({"codec_type": "video", "width": 1920, "height": 1080, "sample_aspect_ratio": "1:1"});
         assert_eq!(size_from_probe(&probe(plain), 640), Some((640, 360)));
-        let odd = json!({"codec_type": "video", "width": 1000, "height": 563});
-        assert_eq!(size_from_probe(&probe(odd), 640), Some((640, 360)), "made even, no pixel aspect given");
+        let unsaid = json!({"codec_type": "video", "width": 1280, "height": 720});
+        assert_eq!(size_from_probe(&probe(unsaid), 640), Some((640, 360)), "no pixel aspect given");
         let wide = json!({"codec_type": "video", "width": 720, "height": 576, "sample_aspect_ratio": "16:15"});
         assert_eq!(size_from_probe(&probe(wide), 640), None, "non-square pixels: ask ffmpeg");
         let turned = json!({"codec_type": "video", "width": 1920, "height": 1080, "side_data_list": [{"rotation": -90}]});
@@ -420,16 +421,23 @@ esac"#);
         assert_eq!(size_from_probe(&cover, 640), None);
     }
 
-    /// Heights measured with ffmpeg 9.0.2 (`-vf scale=640:-2`, the testsrc-runner:matrix image) for these input
-    /// sizes, so the arithmetic in `size_from_probe` is held to what ffmpeg really does.
+    /// Where `scale=640:-2` gives the exact height, the pixels stay square and the whole chain is 640 wide.
     #[test]
-    fn the_even_height_is_what_ffmpegs_scale_gives() {
-        for (iw, ih, h) in [(853, 480, 360), (1001, 563, 360), (719, 405, 360), (1279, 721, 360), (642, 362, 360), (1920, 1080, 360),
-                            (1440, 1080, 480), (720, 576, 512), (352, 288, 524), (3440, 1440, 268), (7680, 4320, 360), (1366, 768, 360),
-                            (321, 241, 480), (4096, 2160, 338), (2048, 1080, 338), (1024, 1025, 640), (641, 641, 640), (100, 333, 2132),
-                            (15, 7, 298)] {
+    fn an_exact_even_height_is_the_whole_chains_size() {
+        for (iw, ih, h) in [(1920, 1080, 360), (1440, 1080, 480), (720, 576, 512), (7680, 4320, 360), (641, 641, 640), (320, 240, 480)] {
             let p = json!({"streams": [{"codec_type": "video", "width": iw, "height": ih}]});
             assert_eq!(size_from_probe(&p, 640), Some((640, h)), "{iw}x{ih}");
+        }
+    }
+
+    /// A rounded (or odd) height leaves the first scale with a non-square pixel aspect, which the second one applies:
+    /// ffmpeg gives 638x360 for 1916x1080 and 641x360 for 853x479.
+    /// Taking 640 cut the rgb24 pipe at the wrong place and no frame could be read.
+    #[test]
+    fn a_rounded_height_is_left_to_ffmpeg() {
+        for (iw, ih) in [(1916, 1080), (853, 479), (853, 480), (1919, 1079), (1001, 563), (1366, 768), (352, 288), (640, 361), (5000, 2)] {
+            let p = json!({"streams": [{"codec_type": "video", "width": iw, "height": ih, "sample_aspect_ratio": "1:1"}]});
+            assert_eq!(size_from_probe(&p, 640), None, "{iw}x{ih}");
         }
     }
 

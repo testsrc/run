@@ -161,6 +161,11 @@ pub fn merge(names: &[String], docs: &[Value]) -> Result<Merged, String> {
         "merged_from": docs.len(), "counts": counts,
         "results": results.iter().map(CaseResult::to_json).collect::<Vec<_>>(),
     });
+    // fast and real-time shards together: the summary says in how many it was on
+    let fast = docs.iter().filter(|d| d["fast"] == true).count();
+    if fast > 0 && fast < docs.len() {
+        doc["fast_shards"] = format!("{fast} of {}", docs.len()).into();
+    }
     // the engine and the player's name, from a part where a case played
     let from_played = |field: &str| (0..docs.len()).filter(|k| played[*k]).map(|k| &docs[k][field]).find(|v| !v.is_null()).cloned();
     doc["engine"] = from_played("engine").unwrap_or(Value::Null);
@@ -207,6 +212,20 @@ mod tests {
 
     fn ids(m: &Merged) -> Vec<&str> {
         m.results.iter().map(|r| r.id.as_str()).collect()
+    }
+
+    #[test]
+    fn fast_is_kept_and_a_mix_says_in_how_many_shards() {
+        let mut docs = three();
+        let m = merge(&names(3), &docs).unwrap();
+        assert_eq!((&m.doc["fast"], &m.doc["fast_shards"]), (&json!(false), &Value::Null));
+        docs[1]["fast"] = true.into();
+        let m = merge(&names(3), &docs).unwrap();
+        assert_eq!((&m.doc["fast"], &m.doc["fast_shards"]), (&json!(true), &json!("1 of 3")));
+        docs[0]["fast"] = true.into();
+        docs[2]["fast"] = true.into();
+        let m = merge(&names(3), &docs).unwrap();
+        assert_eq!((&m.doc["fast"], &m.doc["fast_shards"]), (&json!(true), &Value::Null));
     }
 
     #[test]
