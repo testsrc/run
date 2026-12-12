@@ -869,7 +869,9 @@ fn conclude(out: &Path, junit: Option<PathBuf>, doc: &Value, results: &[CaseResu
             let mut md = report::github_summary(results, player_name, snapshot, &tested_line(doc));
             if doc["fast"] == true {
                 let n = results.iter().filter(|r| r.unsynced).count();
-                md += &format!("\n**Fast mode:** {n} cases with no timing check played faster than real time; the others, and every case of a player that can't, in real time.\n");
+                // a merge of fast and real-time shards: say how many were fast
+                let shards = doc["fast_shards"].as_str().map(|s| format!(" in {s} shards")).unwrap_or_default();
+                md += &format!("\n**Fast mode{shards}:** {n} cases with no timing check played faster than real time; the others, and every case of a player that can't, in real time.\n");
             }
             md += note;
             if let Some(m) = setup {
@@ -980,6 +982,30 @@ fn events_file(outdir: &Path, id: &str) -> PathBuf {
     outdir.join("events").join(format!("{id}.ndjson"))
 }
 
+/// The `_play` process of one case, before the evidence options: this program again, told how to play it.
+#[allow(clippy::too_many_arguments)]
+fn player_process(player: Player, command: Option<&str>, path: &Path, events_path: &Path, facts: &Value, ex: &Value, width: u32,
+                  capture: &str, play_s: f64, unsynced: bool) -> Command {
+    let colour = &ex["colour"];
+    let exe = std::env::current_exe().unwrap_or_else(|e| die(&e.to_string()));
+    let mut cmd = Command::new(exe);
+    cmd.env_remove("TESTSRC_TOKEN"); // the player is the code under test: it gets the file, not the token
+    cmd.arg("_play").arg(player.name())
+        .arg(path).arg(events_path)
+        .args(["--timeout", &play_s.to_string(), "--width", &width.to_string(), "--capture", capture])
+        .args(["--matrix", colour["matrix"].as_str().unwrap_or("bt709"), "--range", colour["range"].as_str().unwrap_or("limited")]);
+    if let (Some(w), Some(h)) = (facts["video"]["width"].as_u64(), facts["video"]["height"].as_u64()) {
+        cmd.args(["--size", &format!("{w}x{h}")]);
+    }
+    if let Some(c) = command {
+        cmd.args(["--command", c]);
+    }
+    if unsynced {
+        cmd.arg("--unsynced");
+    }
+    cmd
+}
+
 /// One case in its own process. None when the time limit (`deadline`) came while it played: the process is killed
 /// and the case counts as not run.
 #[allow(clippy::too_many_arguments)]
@@ -992,23 +1018,7 @@ fn play_case(player: Player, command: Option<&str>, id: &str, path: &Path, facts
     let _ = std::fs::remove_file(&events_path);
     let play_s = ex["duration_s"].as_f64().unwrap_or(10.0) * 2.0 + 20.0; // real time, with room for start-up
     let unsynced = unsynced_case(fast, player, ex);
-    let colour = &ex["colour"];
-    let exe = std::env::current_exe().unwrap_or_else(|e| die(&e.to_string()));
-    let mut cmd = Command::new(exe);
-    cmd.env_remove("TESTSRC_TOKEN"); // the player is the code under test: it gets the file, not the token
-    cmd.arg("_play").arg(player.name())
-        .arg(path).arg(&events_path)
-        .args(["--timeout", &play_s.to_string(), "--width", &width.to_string(), "--capture", capture])
-        .args(["--matrix", colour["matrix"].as_str().unwrap_or("bt709"), "--range", colour["range"].as_str().unwrap_or("limited")]);
-    if let (Some(w), Some(h)) = (facts["video"]["width"].as_u64(), facts["video"]["height"].as_u64()) {
-        cmd.args(["--size", &format!("{w}x{h}")]);
-    }
-    if let Some(c) = command {
-        cmd.args(["--command", c]);
-    }
-    if unsynced {
-        cmd.arg("--unsynced");
-    }
+    let mut cmd = player_process(player, command, path, &events_path, facts, ex, width, capture, play_s, unsynced);
     if evidence {
         cmd.arg("--evidence");
         if player == Player::Gstreamer {
@@ -1136,8 +1146,21 @@ mod audio_tests {
 
 #[cfg(test)]
 mod expectation_tests {
-    use super::{expectation, unsynced_case, Player};
+    use super::{expectation, player_process, unsynced_case, Cli, Cmd, Player};
+    use clap::Parser;
     use serde_json::json;
+    use std::path::Path;
+
+    #[test]
+    fn unsynced_reaches_the_player_process() {
+        for unsynced in [true, false] {
+            let ex = json!({"colour": {}});
+            let cmd = player_process(Player::Mpv, None, Path::new("a.mp4"), Path::new("a.ndjson"), &json!({}), &ex, 640, "yuv", 30.0, unsynced);
+            let args = std::iter::once("testsrc".as_ref()).chain(cmd.get_args());
+            let Ok(Cli { cmd: Cmd::Play { unsynced: got, .. } }) = Cli::try_parse_from(args) else { panic!("not a _play command") };
+            assert_eq!(got, unsynced);
+        }
+    }
 
     #[test]
     fn only_untimed_cases_play_unsynced_and_only_with_fast() {

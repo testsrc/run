@@ -54,7 +54,7 @@ fn api_with(cases: &[&str], fail_at: Option<Fail>, sets: serde_json::Value) -> (
             shas["seg.ts"] = Sha256::digest(&seg).iter().map(|b| format!("{b:02x}")).collect::<String>().into();
             names.push("seg.ts");
         }
-        let facts = serde_json::json!({
+        let mut facts = serde_json::json!({
             "id": id, "files": names, "sha256": shas, "video": {"codec": "h264", "width": 64, "height": 36},
             // an id with "long" in it lasts 5 minutes: the cases a default run holds back
             "expect": {"duration_s": if id.contains("long") { 300.0 } else if id.contains("late") { 3601.0 } else { 1.0 }},
@@ -62,6 +62,10 @@ fn api_with(cases: &[&str], fail_at: Option<Fail>, sets: serde_json::Value) -> (
             "recipe": {"duration_s": if id.contains("long") { 300 } else { 1 }},
             "container": {"duration_s": if id.contains("late") { 3601.0 } else { 1.0 }},
         });
+        // "untimed": no timing check, so --fast may play it off the clock
+        if id.contains("untimed") {
+            facts["expect"]["outcome"] = "may-refuse".into();
+        }
         // "gone": the catalog lists it, but its file (or with "nofacts", its fact sheet) answers 404
         if !id.contains("nofacts") {
             routes.insert(format!("/v1/cases/{id}/facts"), facts.to_string().into_bytes());
@@ -207,6 +211,36 @@ fn results(dir: &Path) -> serde_json::Value {
 }
 
 const CASES: [&str; 3] = ["codec/a.mp4", "codec/b.mp4", "codec/c.mp4"];
+
+/// A libmpv whose every function returns -1, so mpv_initialize fails and nothing has to be installed.
+fn stub_libmpv(dir: &Path) -> PathBuf {
+    let c: String = ["create", "initialize", "set_option_string", "set_property_string", "command", "wait_event", "get_property",
+                     "get_property_string", "request_log_messages", "error_string", "free", "terminate_destroy",
+                     "render_context_create", "render_context_set_update_callback", "render_context_update",
+                     "render_context_render", "render_context_report_swap", "render_context_free"]
+        .iter().map(|f| format!("int mpv_{f}(void) {{ return -1; }}\n")).collect();
+    std::fs::write(dir.join("stub.c"), c).unwrap();
+    let lib = dir.join("libmpv-stub.so");
+    assert!(Command::new("cc").args(["-shared", "-fPIC", "-o"]).arg(&lib).arg(dir.join("stub.c")).status().unwrap().success());
+    lib
+}
+
+/// `--fast` in results.json: the run says so, and the case that played off the clock says `realtime: false`.
+#[test]
+fn fast_marks_the_cases_played_off_the_clock() {
+    let (base, _) = api(&["codec/untimed-a.mp4"], None);
+    for (fast, name) in [(true, "fast"), (false, "not-fast")] {
+        let dir = tmp(name);
+        let lib = stub_libmpv(&dir);
+        let extra: &[&str] = if fast { &["--fast"] } else { &[] };
+        let out = dir.join("out");
+        testsrc(&[&["run", "--player", "mpv", "--cache", dir.join("cache").to_str().unwrap(), "--out", out.to_str().unwrap()], extra].concat(),
+                &base, &[("TESTSRC_TOKEN", TOKEN), ("LIBMPV", lib.to_str().unwrap())]);
+        let r = results(&dir);
+        assert_eq!(r["fast"], fast, "{r}");
+        assert_eq!(r["results"][0]["realtime"] == false, fast, "{r}");
+    }
+}
 
 #[test]
 fn all_pass() {
